@@ -1,0 +1,34 @@
+# Build & vendor artifacts
+vendor/
+dist/
+.build/
+android/.gradle/
+android/build/
+android/app/build/
+android/app/.cxx/
+android/local.properties
+android/app/libs/*.aar
+android/app/src/main/assets/models/
+android/app/src/main/assets/TinyASRBuildInfo.json
+android/app/src/main/jniLibs/
+android/tinyasr-jni/target/
+
+# Large model binaries
+*.tzf
+*.tzf.gz
+*.onnx
+*.onnx.gz
+*.gguf
+*.tar.bz2
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Secrets & IDE
+.env
+.env.*
+.idea/
+*.iml
+.DS_Store
+Thumbs.db

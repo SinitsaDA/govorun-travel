@@ -1,0 +1,149 @@
+name: Build Govorun Travel Android APK
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Опубликовать APK в Releases'
+        type: boolean
+        default: false
+      release_tag:
+        description: 'Тег релиза (например v1.0.0)'
+        type: string
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build Govorun Travel APK (arm64-v8a)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Configure Android NDK & CMake 3.22.1
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          NDK_DIR="$(ls -d "$SDK_ROOT"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$NDK_DIR" ]; then
+            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+            NDK_DIR="$SDK_ROOT/ndk/27.2.12479018"
+          fi
+          if [ ! -d "$SDK_ROOT/cmake/3.22.1" ]; then
+            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "cmake;3.22.1"
+          fi
+          echo "Using NDK: $NDK_DIR"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Prepare tinyasr, llama.cpp, models, and sherpa-onnx AAR
+        run: bash scripts/prepare-assets.sh
+
+      - name: Run Rust JNI host tests (dual RU+ZH)
+        working-directory: android/tinyasr-jni
+        run: cargo test --release
+
+      - name: Cross-compile libtinyasr.so (arm64-v8a)
+        working-directory: android/tinyasr-jni
+        run: |
+          cargo ndk \
+            -t arm64-v8a \
+            --platform 26 \
+            -o ../app/src/main/jniLibs \
+            build --release
+          ls -lh ../app/src/main/jniLibs/arm64-v8a/libtinyasr.so
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Run Android unit tests
+        working-directory: android
+        run: gradle testReleaseUnitTest --no-daemon
+
+      - name: Configure APK signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > /tmp/govorun-travel-release.jks
+            echo "ANDROID_KEYSTORE_PATH=/tmp/govorun-travel-release.jks" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=${KEY_PASS:-$KEYSTORE_PASS}" >> "$GITHUB_ENV"
+          else
+            keytool -genkeypair -v \
+              -keystore /tmp/govorun-travel-ephemeral.jks \
+              -alias govorun-travel \
+              -keyalg RSA -keysize 2048 -validity 3650 \
+              -storepass govorun-travel-ci \
+              -keypass govorun-travel-ci \
+              -dname "CN=Govorun Travel, O=SinitsaDA, L=Home, C=RU"
+            echo "ANDROID_KEYSTORE_PATH=/tmp/govorun-travel-ephemeral.jks" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=govorun-travel-ci" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=govorun-travel" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=govorun-travel-ci" >> "$GITHUB_ENV"
+          fi
+
+      - name: Assemble release APK (arm64-v8a)
+        working-directory: android
+        run: |
+          gradle assembleRelease --no-daemon
+          mkdir -p ../dist
+          cp app/build/outputs/apk/release/app-release.apk ../dist/GovorunTravel-arm64.apk
+          (cd ../dist && sha256sum GovorunTravel-arm64.apk > SHA256SUMS.txt)
+          ls -lh ../dist/
+
+      - name: Upload APK build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: govorun-travel-apk
+          path: |
+            dist/GovorunTravel-arm64.apk
+            dist/SHA256SUMS.txt
+
+      - name: Publish APK to GitHub Releases
+        if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="${{ inputs.release_tag }}"
+          fi
+          gh release create "$TAG" \
+            dist/GovorunTravel-arm64.apk \
+            dist/SHA256SUMS.txt \
+            --title "Govorun Travel $TAG" \
+            --notes "Полностью офлайн переводчик RU ↔ ZH для Android (tinyasr + HY-MT1.5 + Piper TTS + Chinese OCR)." \
+            || gh release upload "$TAG" dist/GovorunTravel-arm64.apk dist/SHA256SUMS.txt --clobber

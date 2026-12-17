@@ -1,0 +1,5 @@
+# Журнал ошибок и решений
+
+- **2026-12-17 — `sherpa-onnx v2.0.4` vs `v1.13.8`:** В `sherpa-onnx v2.0.4` параметр `dataDir` (espeak-ng) объявлен устаревшим и игнорируется, из-за чего стандартные Piper-модели (`vits-piper-ru_RU-*`, `vits-piper-zh_CN-*`) без внешней фонемизации не работают. Решение: зафиксирована проверенная версия **`sherpa-onnx v1.13.8`** (`sherpa-onnx-static-link-onnxruntime-1.13.8.aar`), где `espeak-ng` работает из коробки.
+- **2026-12-17 — `llama.cpp b13409` C API:** В новых сборках `llama.cpp` вместо `llama_decode` и `llama_kv_cache_clear` используются `llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)` и `llama_memory_clear(llama_get_memory(ctx), false)`. Решение: `hymt_jni.cpp` написан строго по исходникам `b13409`.
+- **2026-12-17 — Китайский OCR без Google Play Services:** Вместо `com.google.android.gms:play-services-mlkit-text-recognition-chinese` (требует интернет и GMS) используется встроенная библиотека `com.google.mlkit:text-recognition-chinese:16.0.1` (~4 МБ), которая работает в авиарежиме и в Китае.
