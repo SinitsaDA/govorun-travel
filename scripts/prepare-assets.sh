@@ -70,7 +70,10 @@ download_tinyasr_model() {
     local dest="$MODELS_DIR/$name"
     if [ ! -f "$dest" ]; then
         echo "==> Downloading $name..."
-        curl -fSL -o "$dest" "https://github.com/dkaraush/tinyasr/raw/${TINYASR_COMMIT}/models/${name}"
+        curl -fSL --retry 5 --retry-delay 3 --retry-all-errors \
+            -o "$dest" "https://raw.githubusercontent.com/dkaraush/tinyasr/${TINYASR_COMMIT}/models/${name}" \
+            || curl -fSL --retry 3 --retry-delay 5 --retry-all-errors \
+            -o "$dest" "https://github.com/dkaraush/tinyasr/raw/${TINYASR_COMMIT}/models/${name}"
     fi
     verify_git_blob_sha1 "$dest" "$expected_blob_sha"
 }
@@ -108,7 +111,7 @@ fi
 SHERPA_AAR_DEST="$ANDROID_LIBS_DIR/$SHERPA_AAR_NAME"
 if [ ! -f "$SHERPA_AAR_DEST" ]; then
     echo "==> Downloading ${SHERPA_AAR_NAME}..."
-    curl -fSL -o "$SHERPA_AAR_DEST" \
+    curl -fSL --retry 5 --retry-delay 3 --retry-all-errors -o "$SHERPA_AAR_DEST" \
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/v${SHERPA_ONNX_VERSION}/${SHERPA_AAR_NAME}"
 fi
 
