@@ -60,13 +60,19 @@ class OfflineTtsEngine(
 
     suspend fun warmUpSherpaIfAvailable() = withContext(dispatcher) {
         if (sherpaZh == null) {
-            modelManager.resolveTtsPaths(OfflineModelManager.TTS_ZH_SPEC)?.let { paths ->
-                sherpaZh = createSherpaTts(paths)
+            val guardKey = OfflineModelManager.TTS_ZH_SPEC.id
+            if (!modelManager.isNativeLoadBlockedByCrash(guardKey)) {
+                modelManager.resolveTtsPaths(OfflineModelManager.TTS_ZH_SPEC)?.let { paths ->
+                    sherpaZh = createSherpaTts(paths, guardKey)
+                }
             }
         }
         if (sherpaRu == null) {
-            modelManager.resolveTtsPaths(OfflineModelManager.TTS_RU_SPEC)?.let { paths ->
-                sherpaRu = createSherpaTts(paths)
+            val guardKey = OfflineModelManager.TTS_RU_SPEC.id
+            if (!modelManager.isNativeLoadBlockedByCrash(guardKey)) {
+                modelManager.resolveTtsPaths(OfflineModelManager.TTS_RU_SPEC)?.let { paths ->
+                    sherpaRu = createSherpaTts(paths, guardKey)
+                }
             }
         }
     }
@@ -147,37 +153,55 @@ class OfflineTtsEngine(
     private fun ensureSherpaFor(language: TravelLanguage): OfflineTts? = when (language) {
         TravelLanguage.ZH -> {
             if (sherpaZh == null) {
-                modelManager.resolveTtsPaths(OfflineModelManager.TTS_ZH_SPEC)?.let {
-                    sherpaZh = createSherpaTts(it)
+                val guardKey = OfflineModelManager.TTS_ZH_SPEC.id
+                if (!modelManager.isNativeLoadBlockedByCrash(guardKey)) {
+                    modelManager.resolveTtsPaths(OfflineModelManager.TTS_ZH_SPEC)?.let {
+                        sherpaZh = createSherpaTts(it, guardKey)
+                    }
                 }
             }
             sherpaZh
         }
         TravelLanguage.RU -> {
             if (sherpaRu == null) {
-                modelManager.resolveTtsPaths(OfflineModelManager.TTS_RU_SPEC)?.let {
-                    sherpaRu = createSherpaTts(it)
+                val guardKey = OfflineModelManager.TTS_RU_SPEC.id
+                if (!modelManager.isNativeLoadBlockedByCrash(guardKey)) {
+                    modelManager.resolveTtsPaths(OfflineModelManager.TTS_RU_SPEC)?.let {
+                        sherpaRu = createSherpaTts(it, guardKey)
+                    }
                 }
             }
             sherpaRu
         }
     }
 
-    private fun createSherpaTts(paths: TtsModelPaths): OfflineTts? = runCatching {
-        val config = OfflineTtsConfig(
-            model = OfflineTtsModelConfig(
-                vits = OfflineTtsVitsModelConfig(
-                    model = paths.modelOnnx,
-                    tokens = paths.tokensTxt,
-                    dataDir = paths.dataDir
+    private fun createSherpaTts(paths: TtsModelPaths, guardKey: String): OfflineTts? {
+        if (paths.dataDir.isBlank() && paths.lexiconTxt.isBlank()) {
+            return null
+        }
+        modelManager.markNativeLoadStarted(guardKey)
+        val created = runCatching {
+            val config = OfflineTtsConfig(
+                model = OfflineTtsModelConfig(
+                    vits = OfflineTtsVitsModelConfig(
+                        model = paths.modelOnnx,
+                        lexicon = paths.lexiconTxt,
+                        tokens = paths.tokensTxt,
+                        dataDir = paths.dataDir
+                    ),
+                    numThreads = 2,
+                    debug = false,
+                    provider = "cpu"
                 ),
-                numThreads = 2,
-                debug = false,
-                provider = "cpu"
+                ruleFsts = paths.ruleFsts
             )
-        )
-        OfflineTts(assetManager = null, config = config)
-    }.getOrNull()
+            OfflineTts(assetManager = null, config = config)
+        }.getOrNull()
+        if (created != null) {
+            modelManager.markNativeLoadSucceeded(guardKey)
+        }
+        return created
+    }
 
     private fun playPcmFloatBlocking(samples: FloatArray, sampleRate: Int) {
         val minBufBytes = AudioTrack.getMinBufferSize(

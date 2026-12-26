@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
+import ru.sinitsada.govorun.travel.BuildConfig
 import ru.sinitsada.govorun.travel.model.OfflineAssetSpec
 import java.io.BufferedInputStream
 import java.io.File
@@ -21,7 +22,9 @@ import java.util.UUID
 data class TtsModelPaths(
     val modelOnnx: String,
     val tokensTxt: String,
-    val dataDir: String
+    val dataDir: String = "",
+    val lexiconTxt: String = "",
+    val ruleFsts: String = ""
 )
 
 data class OfflineAssetsState(
@@ -179,11 +182,47 @@ class OfflineModelManager(private val context: Context) {
         val onnx = dir.walkTopDown().firstOrNull { it.isFile && it.name.endsWith(".onnx") } ?: return null
         val tokens = dir.walkTopDown().firstOrNull { it.isFile && it.name == "tokens.txt" } ?: return null
         val espeak = dir.walkTopDown().firstOrNull { it.isDirectory && it.name == "espeak-ng-data" }
+            ?.takeIf { d ->
+                File(d, "phontab").exists() &&
+                    File(d, "phonindex").exists() &&
+                    File(d, "phondata").exists() &&
+                    File(d, "intonations").exists()
+            }
+        val lexicon = dir.walkTopDown().firstOrNull { it.isFile && it.name == "lexicon.txt" }
+        // Guard against sherpa-onnx C++ exit(-1) when both dataDir and lexicon are empty
+        if (espeak == null && lexicon == null) return null
+
+        val fsts = listOf("phone.fst", "date.fst", "number.fst")
+            .mapNotNull { fstName ->
+                dir.walkTopDown().firstOrNull { it.isFile && it.name == fstName }?.absolutePath
+            }
+            .joinToString(",")
+
         return TtsModelPaths(
             modelOnnx = onnx.absolutePath,
             tokensTxt = tokens.absolutePath,
-            dataDir = espeak?.absolutePath ?: ""
+            dataDir = espeak?.absolutePath ?: "",
+            lexiconTxt = if (espeak == null) (lexicon?.absolutePath ?: "") else "",
+            ruleFsts = fsts
         )
+    }
+
+    // Native crash-loop guard: prevents repeated C++ abort/exit(-1) crashes on startup
+    private fun guardFile(key: String): File =
+        File(context.noBackupFilesDir, "native_guard_${key}_v${BuildConfig.VERSION_CODE}.flag")
+
+    fun isNativeLoadBlockedByCrash(key: String): Boolean = guardFile(key).exists()
+
+    fun markNativeLoadStarted(key: String) {
+        runCatching { guardFile(key).writeText(System.currentTimeMillis().toString()) }
+    }
+
+    fun markNativeLoadSucceeded(key: String) {
+        runCatching { guardFile(key).delete() }
+    }
+
+    fun clearNativeLoadGuard(key: String) {
+        runCatching { guardFile(key).delete() }
     }
 
     fun computeFreeStorageBytes(): Long = runCatching {
@@ -300,6 +339,7 @@ class OfflineModelManager(private val context: Context) {
             }
 
             if (spec.isTarBz2) {
+                clearNativeLoadGuard(spec.id)
                 _state.value = _state.value.copy(stageMessage = "Распаковка голоса…")
                 val destDir = File(ttsDir, spec.fileName)
                 val stagingDir = File(ttsDir, "${spec.fileName}.staging-${UUID.randomUUID()}")
@@ -316,6 +356,7 @@ class OfflineModelManager(private val context: Context) {
                     throw t
                 }
             } else {
+                clearNativeLoadGuard("hymt")
                 val dest = File(translateDir, spec.fileName)
                 if (dest.exists()) dest.delete()
                 if (!tmpDownload.renameTo(dest)) {

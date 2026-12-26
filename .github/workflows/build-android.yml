@@ -14,7 +14,7 @@ on:
       release_tag:
         description: 'Тег релиза (например v2.0.0)'
         type: string
-        default: 'v2.0.0'
+        default: 'v2.0.1'
 
 permissions:
   contents: write

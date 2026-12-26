@@ -58,8 +58,15 @@ class HyMtTranslatorEngine(
             lastUsedElapsedMs = SystemClock.elapsedRealtime()
             return@withContext true
         }
+        if (modelManager.isNativeLoadBlockedByCrash("hymt")) {
+            _state.value = TranslatorState.Error(
+                "Предыдущий запуск Hy-MT3 аварийно завершился. Перекачайте модель на вкладке «Модели»."
+            )
+            return@withContext false
+        }
         _state.value = TranslatorState.Loading("Загружаю Hy-MT3-1.8B в память…")
         try {
+            modelManager.markNativeLoadStarted("hymt")
             if (!backendInited) {
                 HyMtNative.nativeInit(context.applicationInfo.nativeLibraryDir)
                 backendInited = true
@@ -70,13 +77,16 @@ class HyMtTranslatorEngine(
                 nThreads = 4
             )
             if (rc != 0) {
+                modelManager.clearNativeLoadGuard("hymt")
                 _state.value = TranslatorState.Error("Не удалось загрузить Hy-MT3 (код $rc)")
                 return@withContext false
             }
+            modelManager.markNativeLoadSucceeded("hymt")
             lastUsedElapsedMs = SystemClock.elapsedRealtime()
             _state.value = TranslatorState.Ready
             true
         } catch (t: Throwable) {
+            modelManager.clearNativeLoadGuard("hymt")
             _state.value = TranslatorState.Error(t.message ?: "Ошибка запуска переводчика")
             false
         }

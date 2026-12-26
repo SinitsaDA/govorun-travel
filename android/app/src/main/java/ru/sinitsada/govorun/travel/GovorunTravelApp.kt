@@ -43,15 +43,15 @@ class GovorunTravelApp : Application() {
 
         appScope.launch {
             modelManager.ensureBundledAsrExtracted()
-            dualAsr.loadBothIfAvailable()
-            tts.warmUpSherpaIfAvailable()
-            if (modelManager.resolveHyMtFile() != null) {
-                translator.ensureLoaded()
-            }
             appUpdater.checkForUpdates(
                 offlineOnly = settingsRepository.settings.value.offlineOnlyMode,
                 silent = true
             )
+            dualAsr.loadBothIfAvailable()
+            if (modelManager.resolveHyMtFile() != null) {
+                translator.ensureLoaded()
+            }
+            tts.warmUpSherpaIfAvailable()
         }
     }
 
