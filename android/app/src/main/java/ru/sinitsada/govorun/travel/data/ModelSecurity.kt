@@ -11,11 +11,15 @@ object ModelSecurity {
     private val ALLOWED_HOSTS = setOf(
         "huggingface.co",
         "hf.co",
+        "hf-mirror.com",
         "cdn-lfs.hf.co",
         "cdn-lfs-us-1.hf.co",
         "cdn-lfs.huggingface.co",
         "cas-bridge.xethub.hf.co",
+        "modelscope.cn",
+        "www.modelscope.cn",
         "github.com",
+        "api.github.com",
         "raw.githubusercontent.com",
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com"
@@ -24,11 +28,14 @@ object ModelSecurity {
     private val ALLOWED_SUFFIXES = listOf(
         ".huggingface.co",
         ".hf.co",
+        ".hf-mirror.com",
+        ".modelscope.cn",
         ".githubusercontent.com"
     )
 
     const val MAX_TAR_UNPACKED_BYTES: Long = 350L * 1024L * 1024L
     const val MAX_GGUF_BYTES: Long = 2_500L * 1024L * 1024L
+    const val MAX_APK_BYTES: Long = 350L * 1024L * 1024L
 
     fun isAllowedDownloadUrl(rawUrl: String): Boolean {
         val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return false

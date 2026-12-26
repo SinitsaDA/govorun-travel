@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import ru.sinitsada.govorun.travel.asr.DualAsrManager
+import ru.sinitsada.govorun.travel.data.AppUpdater
 import ru.sinitsada.govorun.travel.data.OfflineModelManager
 import ru.sinitsada.govorun.travel.data.SettingsRepository
 import ru.sinitsada.govorun.travel.ocr.PhotoOcrEngine
@@ -18,6 +19,8 @@ class GovorunTravelApp : Application() {
     lateinit var settingsRepository: SettingsRepository
         private set
     lateinit var modelManager: OfflineModelManager
+        private set
+    lateinit var appUpdater: AppUpdater
         private set
     lateinit var dualAsr: DualAsrManager
         private set
@@ -32,6 +35,7 @@ class GovorunTravelApp : Application() {
         super.onCreate()
         settingsRepository = SettingsRepository(this)
         modelManager = OfflineModelManager(this)
+        appUpdater = AppUpdater(this)
         dualAsr = DualAsrManager(modelManager)
         translator = HyMtTranslatorEngine(this, modelManager)
         tts = OfflineTtsEngine(this, modelManager)
@@ -44,6 +48,10 @@ class GovorunTravelApp : Application() {
             if (modelManager.resolveHyMtFile() != null) {
                 translator.ensureLoaded()
             }
+            appUpdater.checkForUpdates(
+                offlineOnly = settingsRepository.settings.value.offlineOnlyMode,
+                silent = true
+            )
         }
     }
 

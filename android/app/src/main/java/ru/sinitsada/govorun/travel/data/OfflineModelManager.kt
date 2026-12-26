@@ -71,7 +71,11 @@ class OfflineModelManager(private val context: Context) {
             fileName = "Hy-MT3-1.8B-Q4_K_M.gguf",
             expectedBytes = 1_348_432_160L,
             expectedSha256 = "bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942",
-            isTarBz2 = false
+            isTarBz2 = false,
+            mirrorUrls = listOf(
+                "https://www.modelscope.cn/models/Tencent-Hunyuan/Hy-MT3-1.8B-GGUF/resolve/master/Hy-MT3-1.8B-Q4_K_M.gguf",
+                "https://hf-mirror.com/tencent/Hy-MT3-1.8B-GGUF/resolve/main/Hy-MT3-1.8B-Q4_K_M.gguf"
+            )
         )
 
         val TTS_ZH_SPEC = OfflineAssetSpec(
@@ -261,9 +265,26 @@ class OfflineModelManager(private val context: Context) {
             lastError = null
         )
 
+        val candidateUrls = listOf(spec.url) + spec.mirrorUrls
         val tmpDownload = File(context.cacheDir, "${spec.id}-${UUID.randomUUID()}.part")
         try {
-            downloadHttpsWithRedirects(spec.url, tmpDownload, spec.expectedBytes)
+            var lastErr: Throwable? = null
+            var downloaded = false
+            for (url in candidateUrls) {
+                if (cancelRequested) break
+                if (!ModelSecurity.isAllowedDownloadUrl(url)) continue
+                try {
+                    if (tmpDownload.exists()) tmpDownload.delete()
+                    downloadHttpsWithRedirects(url, tmpDownload, spec.expectedBytes)
+                    downloaded = true
+                    break
+                } catch (err: Throwable) {
+                    lastErr = err
+                }
+            }
+            if (!downloaded && !cancelRequested) {
+                throw lastErr ?: IllegalStateException("Не удалось скачать ${spec.title} ни с одного зеркала")
+            }
 
             if (cancelRequested) {
                 _state.value = _state.value.copy(lastError = "Загрузка отменена")

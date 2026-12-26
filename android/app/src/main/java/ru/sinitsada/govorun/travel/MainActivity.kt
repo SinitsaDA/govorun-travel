@@ -26,6 +26,8 @@ import androidx.compose.material.icons.rounded.AirplanemodeActive
 import androidx.compose.material.icons.rounded.Book
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -153,6 +155,7 @@ class MainActivity : ComponentActivity() {
             val settings by app.settingsRepository.settings.collectAsState()
             val messages by app.settingsRepository.dialogue.collectAsState()
             val assetsState by app.modelManager.state.collectAsState()
+            val updateState by app.appUpdater.state.collectAsState()
             val asrState by app.dualAsr.state.collectAsState()
             val translatorState by app.translator.state.collectAsState()
             val recLang by recordingLang.collectAsState()
@@ -231,7 +234,17 @@ class MainActivity : ComponentActivity() {
                             NavigationBarItem(
                                 selected = selectedTab == 3,
                                 onClick = { selectedTab = 3 },
-                                icon = { Icon(Icons.Rounded.AirplanemodeActive, contentDescription = null) },
+                                icon = {
+                                    BadgedBox(
+                                        badge = {
+                                            if (updateState.availableRelease != null) {
+                                                Badge()
+                                            }
+                                        }
+                                    ) {
+                                        Icon(Icons.Rounded.AirplanemodeActive, contentDescription = null)
+                                    }
+                                },
                                 label = {
                                     Text(if (assetsState.isFullyReadyForChina) "Готово" else "Модели")
                                 }
@@ -370,11 +383,25 @@ class MainActivity : ComponentActivity() {
 
                             3 -> ReadinessScreen(
                                 assetsState = assetsState,
+                                updateState = updateState,
                                 asrState = asrState,
                                 translatorState = translatorState,
                                 settings = settings,
                                 selfTestLog = testLog,
                                 micTestActive = mTestActive,
+                                onCheckUpdates = {
+                                    lifecycleScope.launch {
+                                        app.appUpdater.checkForUpdates(
+                                            offlineOnly = settings.offlineOnlyMode,
+                                            silent = false
+                                        )
+                                    }
+                                },
+                                onInstallUpdate = { rel ->
+                                    lifecycleScope.launch {
+                                        app.appUpdater.downloadAndInstall(rel, settings.offlineOnlyMode)
+                                    }
+                                },
                                 onDownloadAll = {
                                     lifecycleScope.launch {
                                         val ok = app.modelManager.downloadAllMissing(settings.offlineOnlyMode)

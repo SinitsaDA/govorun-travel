@@ -50,6 +50,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import ru.sinitsada.govorun.travel.BuildConfig
 import ru.sinitsada.govorun.travel.asr.DualAsrState
+import ru.sinitsada.govorun.travel.data.AppReleaseInfo
+import ru.sinitsada.govorun.travel.data.AppUpdateState
 import ru.sinitsada.govorun.travel.data.OfflineAssetsState
 import ru.sinitsada.govorun.travel.data.OfflineModelManager
 import ru.sinitsada.govorun.travel.model.MicInputMode
@@ -67,11 +69,14 @@ import ru.sinitsada.govorun.travel.ui.theme.TravelJadeGreen
 @Composable
 fun ReadinessScreen(
     assetsState: OfflineAssetsState,
+    updateState: AppUpdateState,
     asrState: DualAsrState,
     translatorState: TranslatorState,
     settings: TravelSettings,
     selfTestLog: String?,
     micTestActive: Boolean,
+    onCheckUpdates: () -> Unit,
+    onInstallUpdate: (AppReleaseInfo) -> Unit,
     onDownloadAll: () -> Unit,
     onDownloadOne: (OfflineAssetSpec) -> Unit,
     onCancelDownload: () -> Unit,
@@ -183,6 +188,45 @@ fun ReadinessScreen(
                             Spacer(Modifier.width(8.dp))
                             Text("Скачать всё для поездки (~1,38 ГБ)", fontWeight = FontWeight.Bold)
                         }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onCheckUpdates,
+                            enabled = !updateState.isChecking && !updateState.isDownloading && !settings.offlineOnlyMode,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (updateState.isChecking) "Проверяю…" else "Проверить обновления")
+                        }
+                        val avail = updateState.availableRelease
+                        if (avail != null && !updateState.isDownloading) {
+                            Button(onClick = { onInstallUpdate(avail) }) {
+                                Text("Обновить v${avail.version}")
+                            }
+                        }
+                    }
+
+                    if (updateState.isDownloading) {
+                        LinearProgressIndicator(
+                            progress = { updateState.downloadFraction },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    if (updateState.statusMessage != null) {
+                        Text(
+                            text = updateState.statusMessage,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TravelJadeGreen
+                        )
+                    }
+                    if (updateState.error != null) {
+                        Text(
+                            text = updateState.error,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
                     }
                 }
             }

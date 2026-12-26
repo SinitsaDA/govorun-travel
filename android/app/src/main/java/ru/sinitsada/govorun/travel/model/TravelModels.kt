@@ -268,7 +268,8 @@ data class OfflineAssetSpec(
     val fileName: String,
     val expectedBytes: Long,
     val expectedSha256: String? = null,
-    val isTarBz2: Boolean = false
+    val isTarBz2: Boolean = false,
+    val mirrorUrls: List<String> = emptyList()
 ) {
     val humanSize: String
         get() = if (expectedBytes >= 1_000_000_000L) {

@@ -11,6 +11,7 @@ import ru.sinitsada.govorun.travel.asr.LidDetectionResult
 import ru.sinitsada.govorun.travel.data.ModelSecurity
 import ru.sinitsada.govorun.travel.data.OfflineModelManager
 import ru.sinitsada.govorun.travel.data.SanyaPhrasebook
+import ru.sinitsada.govorun.travel.data.SemverUtils
 import ru.sinitsada.govorun.travel.model.TranslationStyle
 import ru.sinitsada.govorun.travel.model.TravelLanguage
 import ru.sinitsada.govorun.travel.model.TravelSettings
@@ -107,9 +108,19 @@ class TravelCoreTest {
     fun modelSecurityValidatesAllDownloadSpecsAndSha256() {
         for (spec in OfflineModelManager.ALL_DOWNLOADABLE) {
             assertTrue("Bad URL for ${spec.id}", ModelSecurity.isAllowedDownloadUrl(spec.url))
+            for (mirror in spec.mirrorUrls) {
+                assertTrue("Bad mirror URL for ${spec.id}: $mirror", ModelSecurity.isAllowedDownloadUrl(mirror))
+            }
             assertNotNull("Missing SHA-256 for ${spec.id}", spec.expectedSha256)
             assertEquals("Invalid SHA-256 len for ${spec.id}", 64, spec.expectedSha256?.length)
         }
+        assertTrue(SemverUtils.isNewer("v2.0.1", "2.0.0"))
+        assertTrue(SemverUtils.isNewer("2.1.0", "2.0.9"))
+        assertFalse(SemverUtils.isNewer("2.0.0", "2.0.0"))
+        assertEquals(
+            "a".repeat(64),
+            SemverUtils.parseExpectedSha256("${"a".repeat(64)}  GovorunTravel-arm64.apk\n", "GovorunTravel-arm64.apk")
+        )
         assertFalse(ModelSecurity.isAllowedDownloadUrl("http://huggingface.co/model.gguf"))
         assertFalse(ModelSecurity.isAllowedDownloadUrl("https://evil.example.com/model.gguf"))
 
