@@ -8,20 +8,29 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
@@ -47,26 +56,36 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.launch
 import ru.sinitsada.govorun.travel.model.OcrBlockResult
+import ru.sinitsada.govorun.travel.ui.theme.TravelAmber
 import java.io.File
+import kotlin.math.roundToInt
 
 @Composable
 fun PhotoTranslateScreen(
@@ -78,6 +97,9 @@ fun PhotoTranslateScreen(
     statusMessage: String?,
     errorMessage: String?,
     showPinyin: Boolean,
+    enableInteractiveOverlay: Boolean,
+    enableAutoPriceConversion: Boolean,
+    yuanToRubleRate: Float,
     onRequestCameraPermission: () -> Unit,
     onCapturedFile: (File) -> Unit,
     onPickFromGallery: () -> Unit,
@@ -88,8 +110,12 @@ fun PhotoTranslateScreen(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+
     var flashOn by remember { mutableStateOf(false) }
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
+    var selectedBlockId by remember { mutableStateOf<String?>(null) }
 
     Column(
         modifier = Modifier
@@ -109,13 +135,16 @@ fun PhotoTranslateScreen(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "100% офлайн OCR + перевод HY-MT1.5",
+                    text = "Офлайн OCR + перевод Hy-MT3",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
             if (previewBitmap != null) {
-                OutlinedButton(onClick = onClearPhoto) {
+                OutlinedButton(onClick = {
+                    selectedBlockId = null
+                    onClearPhoto()
+                }) {
                     Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("Новое фото")
@@ -130,7 +159,7 @@ fun PhotoTranslateScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = "Чтение иероглифов с фото (OCR) уже работает, но для перевода на русский скачайте HY-MT1.5 на вкладке «Готовность».",
+                    text = "Чтение иероглифов с фото (OCR) уже работает, но для перевода на русский скачайте Hy-MT3 на вкладке «Модели».",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onErrorContainer,
                     modifier = Modifier.padding(12.dp)
@@ -139,7 +168,6 @@ fun PhotoTranslateScreen(
         }
 
         if (previewBitmap == null) {
-            // === LIVE CAMERA PREVIEW MODE ===
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -305,17 +333,118 @@ fun PhotoTranslateScreen(
                 }
             }
         } else {
-            // === CAPTURED PHOTO + LINE-BY-LINE TRANSLATION RESULTS ===
+            // === INTERACTIVE ZOOMABLE PHOTO + BOUNDING BOXES ===
             val imgBitmap = remember(previewBitmap) { previewBitmap.asImageBitmap() }
-            Image(
-                bitmap = imgBitmap,
-                contentDescription = "Сфотографированное меню",
-                contentScale = ContentScale.Crop,
+            val ratio = (previewBitmap.width.toFloat() / previewBitmap.height.toFloat()).coerceIn(0.45f, 2.2f)
+            var scale by remember(previewBitmap) { mutableFloatStateOf(1f) }
+            var offset by remember(previewBitmap) { mutableStateOf(Offset.Zero) }
+
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(165.dp)
+                    .height(if (enableInteractiveOverlay) 235.dp else 165.dp)
                     .clip(RoundedCornerShape(16.dp))
-            )
+                    .background(Color(0xFF0E131B))
+                    .pointerInput(enableInteractiveOverlay, previewBitmap) {
+                        if (!enableInteractiveOverlay) return@pointerInput
+                        detectTapGestures(onDoubleTap = {
+                            scale = 1f
+                            offset = Offset.Zero
+                        })
+                    }
+                    .pointerInput(enableInteractiveOverlay, previewBitmap) {
+                        if (!enableInteractiveOverlay) return@pointerInput
+                        detectTransformGestures { _, pan, zoom, _ ->
+                            val nextScale = (scale * zoom).coerceIn(1f, 3.5f)
+                            scale = nextScale
+                            offset = if (nextScale <= 1.01f) {
+                                Offset.Zero
+                            } else {
+                                Offset(
+                                    x = (offset.x + pan.x).coerceIn(-600f, 600f),
+                                    y = (offset.y + pan.y).coerceIn(-600f, 600f)
+                                )
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .graphicsLayer {
+                            scaleX = scale
+                            scaleY = scale
+                            translationX = offset.x
+                            translationY = offset.y
+                        }
+                        .aspectRatio(ratio)
+                ) {
+                    val density = LocalDensity.current
+                    val wPx = with(density) { maxWidth.toPx() }
+                    val hPx = with(density) { maxHeight.toPx() }
+
+                    Image(
+                        bitmap = imgBitmap,
+                        contentDescription = "Сфотографированное меню",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
+
+                    if (enableInteractiveOverlay) {
+                        ocrResults.forEachIndexed { idx, block ->
+                            val b = block.bounds ?: return@forEachIndexed
+                            val isSel = selectedBlockId == block.id
+                            val boxW = ((b.right - b.left) * wPx).coerceAtLeast(18f)
+                            val boxH = ((b.bottom - b.top) * hPx).coerceAtLeast(16f)
+                            Box(
+                                modifier = Modifier
+                                    .offset {
+                                        IntOffset(
+                                            (b.left * wPx).roundToInt(),
+                                            (b.top * hPx).roundToInt()
+                                        )
+                                    }
+                                    .size(
+                                        width = with(density) { boxW.toDp() },
+                                        height = with(density) { boxH.toDp() }
+                                    )
+                                    .background(
+                                        if (isSel) TravelAmber.copy(alpha = 0.36f)
+                                        else Color(0xFF0A5E96).copy(alpha = 0.16f)
+                                    )
+                                    .border(
+                                        width = if (isSel) 2.dp else 1.dp,
+                                        color = if (isSel) TravelAmber else Color.White.copy(alpha = 0.85f),
+                                        shape = RoundedCornerShape(3.dp)
+                                    )
+                                    .clickable {
+                                        selectedBlockId = block.id
+                                        scope.launch {
+                                            listState.animateScrollToItem(idx)
+                                        }
+                                    }
+                            )
+                        }
+                    }
+                }
+
+                if (enableInteractiveOverlay) {
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(8.dp)
+                    ) {
+                        Text(
+                            text = if (scale > 1.05f) "2× тап — сброс" else "Нажмите рамку / зум",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+            }
 
             if (isBusy) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
@@ -349,18 +478,23 @@ fun PhotoTranslateScreen(
                 }
             } else {
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(bottom = 16.dp)
                 ) {
-                    items(
+                    itemsIndexed(
                         items = ocrResults,
-                        key = { it.id },
-                        contentType = { "ocr_block" }
-                    ) { block ->
+                        key = { _, item -> item.id },
+                        contentType = { _, _ -> "ocr_block" }
+                    ) { _, block ->
                         OcrTranslationCard(
                             block = block,
+                            selected = selectedBlockId == block.id,
                             showPinyin = showPinyin,
+                            showPriceRub = enableAutoPriceConversion,
+                            yuanToRubleRate = yuanToRubleRate,
+                            onSelect = { selectedBlockId = block.id },
                             onSpeakWantThis = { onSpeakWantThisDish(block) },
                             onShowFullscreen = { onShowDishFullscreen(block) }
                         )
@@ -374,24 +508,71 @@ fun PhotoTranslateScreen(
 @Composable
 private fun OcrTranslationCard(
     block: OcrBlockResult,
+    selected: Boolean,
     showPinyin: Boolean,
+    showPriceRub: Boolean,
+    yuanToRubleRate: Float,
+    onSelect: () -> Unit,
     onSpeakWantThis: () -> Unit,
     onShowFullscreen: () -> Unit
 ) {
     Card(
-        onClick = onShowFullscreen,
+        onClick = {
+            onSelect()
+            onShowFullscreen()
+        },
         shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-        modifier = Modifier.fillMaxWidth()
+        colors = CardDefaults.cardColors(
+            containerColor = if (selected) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+            } else {
+                MaterialTheme.colorScheme.surface
+            }
+        ),
+        elevation = CardDefaults.cardElevation(defaultElevation = if (selected) 3.dp else 1.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (selected) Modifier.border(1.5.dp, TravelAmber, RoundedCornerShape(14.dp))
+                else Modifier
+            )
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
-            Text(
-                text = block.originalZh,
-                fontSize = 19.sp,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.secondary
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top
+            ) {
+                Text(
+                    text = block.originalZh,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.weight(1f)
+                )
+                if (showPriceRub && block.detectedPriceYuan != null) {
+                    val rub = (block.detectedPriceYuan * yuanToRubleRate).roundToInt()
+                    val cnyText = if (block.detectedPriceYuan % 1f == 0f) {
+                        block.detectedPriceYuan.toInt().toString()
+                    } else {
+                        String.format("%.1f", block.detectedPriceYuan)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = "¥$cnyText ≈ $rub ₽",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+            }
+
             if (showPinyin && block.pinyin.isNotBlank()) {
                 Text(
                     text = block.pinyin,

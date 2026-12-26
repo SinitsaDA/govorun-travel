@@ -12,9 +12,9 @@ on:
         type: boolean
         default: false
       release_tag:
-        description: 'Тег релиза (например v1.0.0)'
+        description: 'Тег релиза (например v2.0.0)'
         type: string
-        default: 'v1.0.0'
+        default: 'v2.0.0'
 
 permissions:
   contents: write
@@ -61,10 +61,10 @@ jobs:
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
 
-      - name: Prepare tinyasr, llama.cpp, models, and sherpa-onnx AAR
+      - name: Prepare tinyasr 27a9038 (ABI v9), tinylid, llama.cpp, models, and sherpa-onnx AAR
         run: bash scripts/prepare-assets.sh
 
-      - name: Run Rust JNI host tests (dual RU+ZH)
+      - name: Run Rust JNI host tests (dual RU+ZH, VAD, tinylid)
         working-directory: android/tinyasr-jni
         run: cargo test --release
 
@@ -87,12 +87,13 @@ jobs:
         working-directory: android
         run: gradle testReleaseUnitTest --no-daemon
 
-      - name: Configure APK signing
+      - name: Configure APK signing (reuses Govorun keystore secrets)
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true) }}
         run: |
           if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ]; then
             echo "$KEYSTORE_B64" | base64 --decode > /tmp/govorun-travel-release.jks
@@ -100,7 +101,12 @@ jobs:
             echo "ANDROID_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
             echo "ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
             echo "ANDROID_KEY_PASSWORD=${KEY_PASS:-$KEYSTORE_PASS}" >> "$GITHUB_ENV"
+            echo "Using permanent Govorun release signing keystore."
+          elif [ "$IS_RELEASE" = "true" ]; then
+            echo "::error::Missing ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS secrets! Refusing to publish a release signed with a temporary key (it would break in-place updates)."
+            exit 1
           else
+            echo "::warning::No release keystore secrets configured yet; generating temporary key for CI verification build only."
             keytool -genkeypair -v \
               -keystore /tmp/govorun-travel-ephemeral.jks \
               -alias govorun-travel \
@@ -145,5 +151,5 @@ jobs:
             dist/GovorunTravel-arm64.apk \
             dist/SHA256SUMS.txt \
             --title "Govorun Travel $TAG" \
-            --notes "Полностью офлайн переводчик RU ↔ ZH для Android (tinyasr + HY-MT1.5 + Piper TTS + Chinese OCR)." \
+            --notes "Большой релиз Govorun Travel v2.0.0: tinyasr 27a9038 (ABI v9) + tinylid авто-диалог без кнопок + умный микрофон (нажал/удержал) + Hy-MT3-1.8B + компактные Piper int8 голоса + интерактивный OCR меню с ценами + полный набор дорожных фич." \
             || gh release upload "$TAG" dist/GovorunTravel-arm64.apk dist/SHA256SUMS.txt --clobber

@@ -25,6 +25,12 @@ object TinyAsrNative {
         lowCpu: Boolean
     ): Long
 
+    @JvmStatic external fun nativeSessionSetContext(
+        sessionHandle: Long,
+        phrasesCsv: String,
+        score: Float
+    )
+
     @JvmStatic external fun nativeSessionPush(
         sessionHandle: Long,
         samples: FloatArray
@@ -37,4 +43,15 @@ object TinyAsrNative {
     @JvmStatic external fun nativeSessionCancel(
         sessionHandle: Long
     )
+
+    // Silero VAD streaming API (hands-free mode)
+    @JvmStatic external fun nativeVadLoad(vadPath: String): Long
+    @JvmStatic external fun nativeVadReset(vadHandle: Long)
+    @JvmStatic external fun nativeVadProcess(vadHandle: Long, samples: FloatArray): Float
+    @JvmStatic external fun nativeVadFree(vadHandle: Long)
+
+    // tinylid RU <-> ZH spoken language ID API
+    @JvmStatic external fun nativeLidLoad(lidPath: String, vadPath: String): Long
+    @JvmStatic external fun nativeLidDetectRuZh(lidHandle: Long, samples: FloatArray): Array<String>?
+    @JvmStatic external fun nativeLidFree(lidHandle: Long)
 }

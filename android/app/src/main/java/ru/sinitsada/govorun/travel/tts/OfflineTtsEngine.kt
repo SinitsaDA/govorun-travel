@@ -112,7 +112,7 @@ class OfflineTtsEngine(
             } else {
                 Result.failure(
                     IllegalStateException(
-                        "Нет доступного офлайн-голоса для ${language.russianName}. Скачайте голос Piper на вкладке «Готовность»."
+                        "Нет доступного офлайн-голоса для ${language.russianName}. Скачайте голос Piper int8 на вкладке «Модели»."
                     )
                 )
             }

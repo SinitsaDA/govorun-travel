@@ -1,6 +1,7 @@
 package ru.sinitsada.govorun.travel.data
 
 import android.content.Context
+import android.os.StatFs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -27,9 +28,12 @@ data class OfflineAssetsState(
     val asrRuReady: Boolean = false,
     val asrZhReady: Boolean = false,
     val vadReady: Boolean = false,
+    val lidReady: Boolean = false,
     val hyMtReady: Boolean = false,
+    val legacyHyMt15Present: Boolean = false,
     val ttsZhReady: Boolean = false,
     val ttsRuReady: Boolean = false,
+    val freeStorageBytes: Long = 0L,
     val activeDownloadId: String? = null,
     val activeDownloadTitle: String? = null,
     val downloadedBytes: Long = 0L,
@@ -38,6 +42,7 @@ data class OfflineAssetsState(
     val lastError: String? = null
 ) {
     val asrBothReady: Boolean get() = asrRuReady && asrZhReady && vadReady
+    val handsFreeModelsReady: Boolean get() = asrBothReady && lidReady
     val ttsBothReady: Boolean get() = ttsZhReady && ttsRuReady
     val isFullyReadyForChina: Boolean get() = asrBothReady && hyMtReady && ttsBothReady
 
@@ -47,45 +52,47 @@ data class OfflineAssetsState(
 
 /**
  * Manages all 100% offline assets:
- *  - Bundled in APK: tinyasr RU (`en-ru-uk.tzf`), ZH (`zh.tzf`), `silero_vad.onnx`, ML Kit Chinese OCR
- *  - Downloaded once before the trip (Wi-Fi):
- *      1. Tencent HY-MT1.5-1.8B Q4_K_M GGUF (1.13 GB, SHA-256 verified)
- *      2. Sherpa-ONNX Piper Chinese voice (`vits-piper-zh_CN-huayan-medium`)
- *      3. Sherpa-ONNX Piper Russian voice (`vits-piper-ru_RU-irina-medium`)
+ *  - Bundled in APK: tinyasr RU (`en-ru-uk.tzf`), ZH (`zh.tzf`), `silero_vad.onnx`, `tinylid.bin`, ML Kit Chinese OCR
+ *  - Downloaded once before the trip (Wi-Fi), ALL SHA-256 verified:
+ *      1. Tencent Hy-MT3-1.8B Q4_K_M GGUF (~1.35 GB, better OCR & terminology than HY-MT1.5)
+ *      2. Sherpa-ONNX Piper int8 Chinese voice (`vits-piper-zh_CN-xiao_ya-medium-int8`, ~13 MB vs 64 MB)
+ *      3. Sherpa-ONNX Piper int8 Russian voice (`vits-piper-ru_RU-irina-medium-int8`, ~20 MB vs 64 MB)
  */
 class OfflineModelManager(private val context: Context) {
 
     companion object {
+        private const val LEGACY_HY_MT_15_FILE = "HY-MT1.5-1.8B-Q4_K_M.gguf"
+
         val HY_MT_SPEC = OfflineAssetSpec(
-            id = "hymt_q4km",
-            title = "Нейросеть-переводчик HY-MT1.5 (RU ↔ ZH)",
-            subtitle = "Tencent HY-MT1.5-1.8B (Q4_K_M) — прямой перевод речи и меню без интернета",
-            url = "https://huggingface.co/tencent/HY-MT1.5-1.8B-GGUF/resolve/main/HY-MT1.5-1.8B-Q4_K_M.gguf",
-            fileName = "HY-MT1.5-1.8B-Q4_K_M.gguf",
-            expectedBytes = 1_133_080_512L,
-            expectedSha256 = "4383ac0c3c8e476de98ff979c2a3f069f8c4fb385e7860cf2d28da896cc477c7",
+            id = "hymt3_q4km",
+            title = "Нейросеть-переводчик Hy-MT3 (RU ↔ ZH)",
+            subtitle = "Tencent Hy-MT3-1.8B (Q4_K_M, 102 языка) — точнее, лучше читает меню и поддерживает словарь терминов",
+            url = "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/main/Hy-MT3-1.8B-Q4_K_M.gguf",
+            fileName = "Hy-MT3-1.8B-Q4_K_M.gguf",
+            expectedBytes = 1_348_432_160L,
+            expectedSha256 = "bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942",
             isTarBz2 = false
         )
 
         val TTS_ZH_SPEC = OfflineAssetSpec(
-            id = "tts_zh_huayan",
-            title = "Китайский голос (озвучка Piper)",
-            subtitle = "Женский голос Mandarin (huayan-medium) — для разговора с китайцами",
-            url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-zh_CN-huayan-medium.tar.bz2",
-            fileName = "tts_zh",
-            expectedBytes = 67_255_926L,
-            expectedSha256 = null,
+            id = "tts_zh_xiaoya_int8",
+            title = "Китайский голос (компактный Piper int8)",
+            subtitle = "xiao_ya-medium-int8 (~13 МБ вместо 64 МБ) — быстрая офлайн-озвучка для собеседника",
+            url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-zh_CN-xiao_ya-medium-int8.tar.bz2",
+            fileName = "tts_zh_int8",
+            expectedBytes = 14_016_124L,
+            expectedSha256 = "eab027e194e70289233cf12308373611fa4e2e96ef2d97354ef433ab663d831f",
             isTarBz2 = true
         )
 
         val TTS_RU_SPEC = OfflineAssetSpec(
-            id = "tts_ru_irina",
-            title = "Русский голос (озвучка Piper)",
-            subtitle = "Женский голос (irina-medium) — озвучивает ответы собеседника по-русски",
-            url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-ru_RU-irina-medium.tar.bz2",
-            fileName = "tts_ru",
-            expectedBytes = 67_153_308L,
-            expectedSha256 = null,
+            id = "tts_ru_irina_int8",
+            title = "Русский голос (компактный Piper int8)",
+            subtitle = "irina-medium-int8 (~20 МБ вместо 64 МБ) — озвучивает ответы по-русски",
+            url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-ru_RU-irina-medium-int8.tar.bz2",
+            fileName = "tts_ru_int8",
+            expectedBytes = 21_149_417L,
+            expectedSha256 = "b0000a509f7551a80742eed5c43b8eb03f469cb9f0a42f6feee96ce0da0ebab8",
             isTarBz2 = true
         )
 
@@ -107,7 +114,7 @@ class OfflineModelManager(private val context: Context) {
     }
 
     suspend fun ensureBundledAsrExtracted() = withContext(Dispatchers.IO) {
-        val bundled = listOf("en-ru-uk.tzf", "zh.tzf", "silero_vad.onnx")
+        val bundled = listOf("en-ru-uk.tzf", "zh.tzf", "silero_vad.onnx", "tinylid.bin")
         for (name in bundled) {
             val target = File(asrDir, name)
             if (target.exists() && target.length() > 1024) continue
@@ -137,9 +144,30 @@ class OfflineModelManager(private val context: Context) {
     fun resolveRuAsrFile(): File? = File(asrDir, "en-ru-uk.tzf").takeIf { it.exists() && it.length() > 1024 }
     fun resolveZhAsrFile(): File? = File(asrDir, "zh.tzf").takeIf { it.exists() && it.length() > 1024 }
     fun resolveVadFile(): File? = File(asrDir, "silero_vad.onnx").takeIf { it.exists() && it.length() > 1024 }
+    fun resolveLidFile(): File? = File(asrDir, "tinylid.bin").takeIf { it.exists() && it.length() > 1024 }
 
     fun resolveHyMtFile(): File? =
         File(translateDir, HY_MT_SPEC.fileName).takeIf { it.exists() && it.length() > 50_000_000L }
+
+    fun resolveLegacyHyMt15File(): File? =
+        File(translateDir, LEGACY_HY_MT_15_FILE).takeIf { it.exists() && it.length() > 1_000_000L }
+
+    fun deleteLegacyModels(): Long {
+        var freed = 0L
+        resolveLegacyHyMt15File()?.let { f ->
+            freed += f.length()
+            f.delete()
+        }
+        listOf("tts_zh", "tts_ru").forEach { oldDirName ->
+            val d = File(ttsDir, oldDirName)
+            if (d.exists()) {
+                freed += d.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                d.deleteRecursively()
+            }
+        }
+        refreshStatus()
+        return freed
+    }
 
     fun resolveTtsPaths(spec: OfflineAssetSpec): TtsModelPaths? {
         val dir = File(ttsDir, spec.fileName)
@@ -154,14 +182,29 @@ class OfflineModelManager(private val context: Context) {
         )
     }
 
+    fun computeFreeStorageBytes(): Long = runCatching {
+        StatFs(context.filesDir.absolutePath).availableBytes
+    }.getOrDefault(0L)
+
+    suspend fun verifyInstalledHyMtIntegrity(): Boolean = withContext(Dispatchers.IO) {
+        val file = resolveHyMtFile() ?: return@withContext false
+        val expected = HY_MT_SPEC.expectedSha256 ?: return@withContext true
+        runCatching {
+            ModelSecurity.sha256Hex(file).equals(expected, ignoreCase = true)
+        }.getOrDefault(false)
+    }
+
     fun refreshStatus() {
         _state.value = _state.value.copy(
             asrRuReady = resolveRuAsrFile() != null,
             asrZhReady = resolveZhAsrFile() != null,
             vadReady = resolveVadFile() != null,
+            lidReady = resolveLidFile() != null,
             hyMtReady = resolveHyMtFile() != null,
+            legacyHyMt15Present = resolveLegacyHyMt15File() != null,
             ttsZhReady = resolveTtsPaths(TTS_ZH_SPEC) != null,
-            ttsRuReady = resolveTtsPaths(TTS_RU_SPEC) != null
+            ttsRuReady = resolveTtsPaths(TTS_RU_SPEC) != null,
+            freeStorageBytes = computeFreeStorageBytes()
         )
     }
 
@@ -298,7 +341,7 @@ class OfflineModelManager(private val context: Context) {
                 instanceFollowRedirects = false
                 connectTimeout = 20_000
                 readTimeout = 30_000
-                setRequestProperty("User-Agent", "GovorunTravel-Android/1.0")
+                setRequestProperty("User-Agent", "GovorunTravel-Android/2.0")
             }
             try {
                 val code = conn.responseCode

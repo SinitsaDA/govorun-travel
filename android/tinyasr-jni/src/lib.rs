@@ -3,8 +3,11 @@ use std::ptr;
 
 use jni::JNIEnv;
 use jni::objects::{JClass, JFloatArray, JObject, JString};
-use jni::sys::{jboolean, jint, jlong, jobjectArray, jstring};
-use tinyasr_core::{DEFAULT_BEAM, Event, Files, Models, Options, Session, Transcription, Word};
+use jni::sys::{jboolean, jfloat, jint, jlong, jobjectArray, jstring};
+use tinyasr_core::{
+    DEFAULT_BEAM, DEFAULT_CONTEXT_SCORE, Event, Models, Options, Session, Transcription, Vad,
+    VadState, Word, lid,
+};
 
 struct EngineHandle {
     models: Models,
@@ -15,6 +18,16 @@ struct SessionHandle {
     session: Session<'static>,
     committed: Vec<Word>,
     partial: Vec<Word>,
+}
+
+struct VadHandle {
+    vad: Vad,
+    state: VadState,
+    remainder: Vec<f32>,
+}
+
+struct LidHandle {
+    model: lid::Model,
 }
 
 impl SessionHandle {
@@ -107,16 +120,9 @@ fn join_words(words: &[Word]) -> String {
 }
 
 fn load_models_from_paths(asr_path: &str, vad_path: &str) -> Result<Models, String> {
-    let asr_bytes = fs::read(asr_path)
-        .map_err(|e| format!("Не удалось прочитать файл модели ({asr_path}): {e}"))?;
-    let vad_bytes = fs::read(vad_path)
-        .map_err(|e| format!("Не удалось прочитать файл VAD ({vad_path}): {e}"))?;
-
-    Models::load(Files {
-        asr: &asr_bytes,
-        vad: &vad_bytes,
-    })
-    .map_err(|e| format!("Ошибка загрузки tinyasr: {e}"))
+    // tinyasr 27a9038 streams `.tzf` directly from disk, saving ~35-40 MB RAM per loaded model.
+    Models::load_file(asr_path, vad_path)
+        .map_err(|e| format!("Ошибка загрузки tinyasr ({asr_path}): {e}"))
 }
 
 fn transcribe_samples(
@@ -133,16 +139,69 @@ fn transcribe_samples(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
-    let effective_beam = if beam_width == 0 { DEFAULT_BEAM } else { beam_width };
+    let effective_beam = if beam_width == 0 {
+        DEFAULT_BEAM
+    } else {
+        beam_width
+    };
 
-    let mut transcription = Transcription::new(models, pcm, &lang_list, effective_beam);
+    // tinyasr 27a9038 streaming Transcription API (bounded RAM)
+    let mut transcription = Transcription::new(models, &lang_list, effective_beam);
     let mut all_words: Vec<Word> = Vec::new();
+    for chunk in pcm.chunks(16_000 * 10) {
+        transcription.push(chunk);
+        for piece in &mut transcription {
+            all_words.extend(piece);
+        }
+    }
+    transcription.finish();
     for piece in &mut transcription {
         all_words.extend(piece);
     }
     let detected_lang = transcription.lang().to_string();
     let text = join_words(&all_words);
     (text, detected_lang)
+}
+
+fn detect_ru_zh(model: &lid::Model, pcm: &[f32]) -> (String, f32, f32, f32, f32) {
+    if pcm.is_empty() {
+        return (String::new(), 0.0, 0.0, 1.0, 0.0);
+    }
+    let speech_owned = model.speech(pcm).unwrap_or_default();
+    let speech_sec = speech_owned.len() as f32 / 16_000.0;
+    let input: &[f32] = if speech_owned.len() >= 1600 {
+        &speech_owned
+    } else {
+        pcm
+    };
+
+    let raw_probs = model.predict(input, lid::Mode::Fast);
+    let restricted = model.restrict(&raw_probs, &["ru", "zh"]);
+    let langs = model.languages();
+
+    let mut p_ru = 0.0f32;
+    let mut p_zh = 0.0f32;
+    let mut p_other = 0.0f32;
+
+    for (i, code) in langs.iter().enumerate() {
+        let p = restricted.get(i).copied().unwrap_or(0.0);
+        let base = code.split(['-', '_']).next().unwrap_or(code).to_ascii_lowercase();
+        match base.as_str() {
+            "ru" => p_ru += p,
+            "zh" => p_zh += p,
+            "other" => p_other += p,
+            _ => {}
+        }
+    }
+
+    let best = if p_ru <= 0.0 && p_zh <= 0.0 {
+        ""
+    } else if p_ru >= p_zh {
+        "ru"
+    } else {
+        "zh"
+    };
+    (best.to_string(), p_ru, p_zh, p_other, speech_sec)
 }
 
 fn throw_illegal_state(env: &mut JNIEnv, message: &str) {
@@ -201,7 +260,11 @@ pub extern "system" fn Java_ru_sinitsada_govorun_travel_asr_TinyAsrNative_native
     match load_models_from_paths(&asr, &vad) {
         Ok(mut models) => {
             let big = pin_to_big_cores();
-            let threads = if big > 0 { big as usize } else { 2.min(num_cpus_fallback()) };
+            let threads = if big > 0 {
+                big as usize
+            } else {
+                2.min(num_cpus_fallback())
+            };
             models.set_threads(threads);
             let handle = Box::new(EngineHandle {
                 models,
@@ -328,7 +391,11 @@ pub extern "system" fn Java_ru_sinitsada_govorun_travel_asr_TinyAsrNative_native
     }
 
     let engine = unsafe { &*(handle as *const EngineHandle) };
-    let beam = if beam_width <= 0 { DEFAULT_BEAM } else { beam_width as usize };
+    let beam = if beam_width <= 0 {
+        DEFAULT_BEAM
+    } else {
+        beam_width as usize
+    };
     let (text, detected_lang) = transcribe_samples(&engine.models, &pcm, &langs_str, beam);
     make_string_array(&mut env, &[&text, &detected_lang])
 }
@@ -360,7 +427,11 @@ pub extern "system" fn Java_ru_sinitsada_govorun_travel_asr_TinyAsrNative_native
     let engine: &'static EngineHandle = unsafe { &*(engine_handle as *const EngineHandle) };
     let opt = Options {
         start_lang: lang_list.first().copied().unwrap_or("").to_string(),
-        beam: if beam_width <= 0 { DEFAULT_BEAM } else { beam_width as usize },
+        beam: if beam_width <= 0 {
+            DEFAULT_BEAM
+        } else {
+            beam_width as usize
+        },
         low_cpu: low_cpu != 0,
         ..Options::default()
     };
@@ -372,6 +443,35 @@ pub extern "system" fn Java_ru_sinitsada_govorun_travel_asr_TinyAsrNative_native
         partial: Vec::new(),
     });
     Box::into_raw(handle) as jlong
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ru_sinitsada_govorun_travel_asr_TinyAsrNative_nativeSessionSetContext(
+    mut env: JNIEnv,
+    _class: JClass,
+    session_handle: jlong,
+    phrases_csv: JString,
+    score: jfloat,
+) {
+    if session_handle == 0 {
+        return;
+    }
+    let raw: String = match env.get_string(&phrases_csv) {
+        Ok(s) => s.into(),
+        Err(_) => return,
+    };
+    let phrases: Vec<&str> = raw
+        .split('|')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let effective_score = if score > 0.0 {
+        score
+    } else {
+        DEFAULT_CONTEXT_SCORE
+    };
+    let handle = unsafe { &mut *(session_handle as *mut SessionHandle) };
+    handle.session.set_context_phrases(&phrases, effective_score);
 }
 
 #[unsafe(no_mangle)]
@@ -441,6 +541,196 @@ pub extern "system" fn Java_ru_sinitsada_govorun_travel_asr_TinyAsrNative_native
     }
 }
 
+// === Silero VAD streaming bridge (for hands-free auto conversation) ===
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ru_sinitsada_govorun_travel_asr_TinyAsrNative_nativeVadLoad(
+    mut env: JNIEnv,
+    _class: JClass,
+    vad_path: JString,
+) -> jlong {
+    let path: String = match env.get_string(&vad_path) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            throw_illegal_state(&mut env, &format!("Неверный путь VAD: {e}"));
+            return 0;
+        }
+    };
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            throw_illegal_state(&mut env, &format!("Не удалось прочитать VAD ({path}): {e}"));
+            return 0;
+        }
+    };
+    match Vad::from_onnx(&bytes) {
+        Ok(vad) => {
+            let handle = Box::new(VadHandle {
+                vad,
+                state: VadState::new(),
+                remainder: Vec::with_capacity(tinyasr_core::vad::CHUNK),
+            });
+            Box::into_raw(handle) as jlong
+        }
+        Err(e) => {
+            throw_illegal_state(&mut env, &format!("Ошибка загрузки Silero VAD: {e}"));
+            0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ru_sinitsada_govorun_travel_asr_TinyAsrNative_nativeVadReset(
+    _env: JNIEnv,
+    _class: JClass,
+    vad_handle: jlong,
+) {
+    if vad_handle == 0 {
+        return;
+    }
+    let handle = unsafe { &mut *(vad_handle as *mut VadHandle) };
+    handle.state = VadState::new();
+    handle.remainder.clear();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ru_sinitsada_govorun_travel_asr_TinyAsrNative_nativeVadProcess(
+    env: JNIEnv,
+    _class: JClass,
+    vad_handle: jlong,
+    samples: JFloatArray,
+) -> jfloat {
+    if vad_handle == 0 {
+        return 0.0;
+    }
+    let len = match env.get_array_length(&samples) {
+        Ok(n) if n > 0 => n as usize,
+        _ => return 0.0,
+    };
+    let mut pcm = vec![0.0f32; len];
+    if env.get_float_array_region(&samples, 0, &mut pcm).is_err() {
+        return 0.0;
+    }
+
+    let handle = unsafe { &mut *(vad_handle as *mut VadHandle) };
+    handle.remainder.extend_from_slice(&pcm);
+
+    let chunk_size = tinyasr_core::vad::CHUNK;
+    let mut max_prob = 0.0f32;
+    let mut offset = 0usize;
+    while offset + chunk_size <= handle.remainder.len() {
+        let p = handle
+            .vad
+            .chunk(&mut handle.state, &handle.remainder[offset..offset + chunk_size]);
+        if p > max_prob {
+            max_prob = p;
+        }
+        offset += chunk_size;
+    }
+    if offset > 0 {
+        handle.remainder.drain(0..offset);
+    }
+    max_prob
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ru_sinitsada_govorun_travel_asr_TinyAsrNative_nativeVadFree(
+    _env: JNIEnv,
+    _class: JClass,
+    vad_handle: jlong,
+) {
+    if vad_handle != 0 {
+        unsafe {
+            drop(Box::from_raw(vad_handle as *mut VadHandle));
+        }
+    }
+}
+
+// === tinylid RU <-> ZH language identification bridge ===
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ru_sinitsada_govorun_travel_asr_TinyAsrNative_nativeLidLoad(
+    mut env: JNIEnv,
+    _class: JClass,
+    lid_path: JString,
+    vad_path: JString,
+) -> jlong {
+    let lid_file: String = match env.get_string(&lid_path) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            throw_illegal_state(&mut env, &format!("Неверный путь tinylid: {e}"));
+            return 0;
+        }
+    };
+    let vad_file: String = match env.get_string(&vad_path) {
+        Ok(s) => s.into(),
+        Err(_) => String::new(),
+    };
+
+    let mut model = match lid::Model::from_file(&lid_file) {
+        Ok(m) => m,
+        Err(e) => {
+            throw_illegal_state(&mut env, &format!("Ошибка загрузки tinylid ({lid_file}): {e}"));
+            return 0;
+        }
+    };
+    if !vad_file.is_empty() {
+        if let Ok(vad_bytes) = fs::read(&vad_file) {
+            let _ = model.set_vad(&vad_bytes);
+        }
+    }
+    let big = pin_to_big_cores();
+    let threads = if big > 0 {
+        big as usize
+    } else {
+        2.min(num_cpus_fallback())
+    };
+    model.set_threads(threads);
+
+    Box::into_raw(Box::new(LidHandle { model })) as jlong
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ru_sinitsada_govorun_travel_asr_TinyAsrNative_nativeLidDetectRuZh(
+    mut env: JNIEnv,
+    _class: JClass,
+    lid_handle: jlong,
+    samples: JFloatArray,
+) -> jobjectArray {
+    if lid_handle == 0 {
+        return make_string_array(&mut env, &["", "0", "0", "1", "0"]);
+    }
+    let len = match env.get_array_length(&samples) {
+        Ok(n) if n > 0 => n as usize,
+        _ => return make_string_array(&mut env, &["", "0", "0", "1", "0"]),
+    };
+    let mut pcm = vec![0.0f32; len];
+    if env.get_float_array_region(&samples, 0, &mut pcm).is_err() {
+        return make_string_array(&mut env, &["", "0", "0", "1", "0"]);
+    }
+
+    let handle = unsafe { &*(lid_handle as *const LidHandle) };
+    let (best, p_ru, p_zh, p_other, speech_sec) = detect_ru_zh(&handle.model, &pcm);
+    let s_ru = format!("{p_ru:.4}");
+    let s_zh = format!("{p_zh:.4}");
+    let s_other = format!("{p_other:.4}");
+    let s_sec = format!("{speech_sec:.3}");
+    make_string_array(&mut env, &[&best, &s_ru, &s_zh, &s_other, &s_sec])
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ru_sinitsada_govorun_travel_asr_TinyAsrNative_nativeLidFree(
+    _env: JNIEnv,
+    _class: JClass,
+    lid_handle: jlong,
+) {
+    if lid_handle != 0 {
+        unsafe {
+            drop(Box::from_raw(lid_handle as *mut LidHandle));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,30 +738,57 @@ mod tests {
     #[test]
     fn join_words_handles_russian_and_chinese() {
         let ru = vec![
-            Word { text: "Без".into(), start: 0.0, end: 0.2, join: false },
-            Word { text: "острого!".into(), start: 0.2, end: 0.5, join: false },
+            Word {
+                text: "Без".into(),
+                start: 0.0,
+                end: 0.2,
+                join: false,
+            },
+            Word {
+                text: "острого!".into(),
+                start: 0.2,
+                end: 0.5,
+                join: false,
+            },
         ];
         assert_eq!(join_words(&ru), "Без острого!");
 
         let zh = vec![
-            Word { text: "不".into(), start: 0.0, end: 0.1, join: false },
-            Word { text: "要".into(), start: 0.1, end: 0.2, join: true },
-            Word { text: "辣".into(), start: 0.2, end: 0.3, join: true },
+            Word {
+                text: "不".into(),
+                start: 0.0,
+                end: 0.1,
+                join: false,
+            },
+            Word {
+                text: "要".into(),
+                start: 0.1,
+                end: 0.2,
+                join: true,
+            },
+            Word {
+                text: "辣".into(),
+                start: 0.2,
+                end: 0.3,
+                join: true,
+            },
         ];
         assert_eq!(join_words(&zh), "不要辣");
     }
 
     #[test]
-    fn loads_dual_ru_and_zh_models_simultaneously() {
+    fn loads_dual_ru_zh_vad_and_tinylid_models() {
         let ru_asr = "../../vendor/models/en-ru-uk.tzf";
         let zh_asr = "../../vendor/models/zh.tzf";
-        let vad = "../../vendor/models/silero_vad.onnx";
+        let vad_path = "../../vendor/models/silero_vad.onnx";
+        let lid_path = "../../vendor/models/tinylid.bin";
         if std::path::Path::new(ru_asr).exists()
             && std::path::Path::new(zh_asr).exists()
-            && std::path::Path::new(vad).exists()
+            && std::path::Path::new(vad_path).exists()
         {
-            let ru_models = load_models_from_paths(ru_asr, vad).expect("RU model should load");
-            let zh_models = load_models_from_paths(zh_asr, vad).expect("ZH model should load");
+            assert_eq!(tinyasr_core::version(), 9);
+            let ru_models = load_models_from_paths(ru_asr, vad_path).expect("RU model should load");
+            let zh_models = load_models_from_paths(zh_asr, vad_path).expect("ZH model should load");
 
             assert!(ru_models.langs().contains(&"ru"));
             assert!(zh_models.langs().iter().any(|l| l.starts_with("zh")));
@@ -480,6 +797,21 @@ mod tests {
             let (zh_text, _) = transcribe_samples(&zh_models, &vec![0.0f32; 16000], "zh", 1);
             assert!(ru_text.is_empty());
             assert!(zh_text.is_empty());
+
+            let vad_bytes = fs::read(vad_path).expect("VAD should read");
+            let vad = Vad::from_onnx(&vad_bytes).expect("VAD should parse");
+            let mut st = VadState::new();
+            let p = vad.chunk(&mut st, &vec![0.0f32; tinyasr_core::vad::CHUNK]);
+            assert!((0.0..=1.0).contains(&p));
+
+            if std::path::Path::new(lid_path).exists() {
+                let mut lid_model =
+                    lid::Model::from_file(lid_path).expect("tinylid model should load");
+                lid_model.set_vad(&vad_bytes).expect("tinylid VAD should load");
+                let (_, p_ru, p_zh, _, _) = detect_ru_zh(&lid_model, &vec![0.0f32; 16000]);
+                assert!((0.0..=1.0).contains(&p_ru));
+                assert!((0.0..=1.0).contains(&p_zh));
+            }
         }
     }
 }

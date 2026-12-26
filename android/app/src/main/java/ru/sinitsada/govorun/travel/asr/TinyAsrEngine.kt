@@ -73,13 +73,29 @@ class TinyAsrEngine(name: String) {
         }
     }
 
-    suspend fun startLiveSession(languageCode: String, beamWidth: Int = 4) {
+    suspend fun startLiveSession(
+        languageCode: String,
+        beamWidth: Int = 4,
+        contextPhrases: List<String> = emptyList()
+    ) {
         cancelLiveSession()
         withContext(dispatcher) {
             val h = handle
             if (h == 0L) throw IllegalStateException("Модель распознавания речи ещё не загружена")
             val session = TinyAsrNative.nativeSessionStart(h, languageCode, beamWidth, false)
             if (session == 0L) throw IllegalStateException("Не удалось запустить потоковое распознавание")
+
+            if (contextPhrases.isNotEmpty()) {
+                val joined = contextPhrases
+                    .map { it.replace("|", " ").trim() }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                    .take(40)
+                    .joinToString("|")
+                if (joined.isNotEmpty()) {
+                    TinyAsrNative.nativeSessionSetContext(session, joined, 1.5f)
+                }
+            }
 
             activeSessionHandle = session
             liveStartMs = SystemClock.elapsedRealtime()
@@ -106,6 +122,25 @@ class TinyAsrEngine(name: String) {
     fun pushLiveChunk(chunk: FloatArray) {
         if (chunk.isEmpty()) return
         chunkChannel?.trySend(chunk)
+    }
+
+    suspend fun transcribeSamples(
+        samples: FloatArray,
+        languageCode: String,
+        beamWidth: Int = 4
+    ): TranscriptionResult = withContext(dispatcher) {
+        val h = handle
+        if (h == 0L || samples.isEmpty()) {
+            return@withContext TranscriptionResult("", languageCode, 0L)
+        }
+        val start = SystemClock.elapsedRealtime()
+        val pair = TinyAsrNative.nativeTranscribe(h, samples, languageCode, beamWidth)
+        val elapsed = (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L)
+        TranscriptionResult(
+            text = pair?.getOrNull(0).orEmpty().trim(),
+            detectedLanguage = pair?.getOrNull(1).orEmpty().ifBlank { languageCode },
+            elapsedMs = elapsed
+        )
     }
 
     suspend fun finishLiveSession(): TranscriptionResult {

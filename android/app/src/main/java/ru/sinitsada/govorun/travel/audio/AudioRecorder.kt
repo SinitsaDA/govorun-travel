@@ -52,6 +52,7 @@ class AudioRecorder {
     @SuppressLint("MissingPermission")
     fun start(
         context: Context? = null,
+        continuousMode: Boolean = false,
         onChunk: ((FloatArray) -> Unit)? = null,
         onAutoStop: (() -> Unit)? = null
     ) {
@@ -127,20 +128,22 @@ class AudioRecorder {
                     val copy = readBuf.copyOf(read)
                     onChunk?.invoke(copy)
 
-                    val hitCap: Boolean
-                    synchronized(bufferLock) {
-                        val rem = MAX_SAMPLES - totalSamples
-                        val take = min(read, rem)
-                        if (take > 0) {
-                            chunks.add(if (take == read) copy else copy.copyOf(take))
-                            totalSamples += take
+                    if (!continuousMode) {
+                        val hitCap: Boolean
+                        synchronized(bufferLock) {
+                            val rem = MAX_SAMPLES - totalSamples
+                            val take = min(read, rem)
+                            if (take > 0) {
+                                chunks.add(if (take == read) copy else copy.copyOf(take))
+                                totalSamples += take
+                            }
+                            hitCap = totalSamples >= MAX_SAMPLES
                         }
-                        hitCap = totalSamples >= MAX_SAMPLES
-                    }
-                    if (hitCap) {
-                        _isRecording.value = false
-                        onAutoStop?.invoke()
-                        break
+                        if (hitCap) {
+                            _isRecording.value = false
+                            onAutoStop?.invoke()
+                            break
+                        }
                     }
                 } else if (read < 0) {
                     break

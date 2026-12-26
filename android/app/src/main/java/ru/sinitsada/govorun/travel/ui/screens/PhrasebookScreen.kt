@@ -2,6 +2,8 @@ package ru.sinitsada.govorun.travel.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,6 +23,7 @@ import androidx.compose.material.icons.rounded.AddLocationAlt
 import androidx.compose.material.icons.rounded.Calculate
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.Restaurant
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
@@ -44,10 +47,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ru.sinitsada.govorun.travel.data.SanyaPhrasebook
+import ru.sinitsada.govorun.travel.model.FoodPreference
 import ru.sinitsada.govorun.travel.model.PhraseCard
 import ru.sinitsada.govorun.travel.model.PhraseCategory
 import ru.sinitsada.govorun.travel.model.TravelSettings
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PhrasebookScreen(
     settings: TravelSettings,
@@ -55,6 +60,7 @@ fun PhrasebookScreen(
     onShowFullscreen: (PhraseCard) -> Unit,
     onAddCustomPlace: (ruTitle: String, zhAddress: String, note: String) -> Unit,
     onDeleteCustomPlace: (String) -> Unit,
+    onToggleFoodPref: (String) -> Unit,
     onOpenCalculator: () -> Unit
 ) {
     var selectedCategory by remember { mutableStateOf(PhraseCategory.FOOD_MENU) }
@@ -155,6 +161,57 @@ fun PhrasebookScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(bottom = 16.dp)
         ) {
+            if (selectedCategory == PhraseCategory.FOOD_MENU && searchQuery.isBlank()) {
+                item(key = "food_prefs", contentType = "food_prefs") {
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Restaurant,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Мои предпочтения и аллергии",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Text(
+                                text = "Отметьте — автоматически добавятся красной строкой на крупную карточку официанту.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                for (pref in FoodPreference.entries) {
+                                    FilterChip(
+                                        selected = pref.id in settings.activeFoodPrefIds,
+                                        onClick = { onToggleFoodPref(pref.id) },
+                                        label = { Text(pref.ruLabel) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             items(
                 items = filteredCards,
                 key = { it.id },
@@ -274,7 +331,7 @@ private fun AddCustomPlaceDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Скопируйте название и адрес отеля иероглифами из брони до вылета — карточка всегда будет под рукой для таксиста.",
+                    text = "Скопируйте название и адрес отеля иероглифами из брони до вылета — карточка всегда будет под рукой для таксиста и подсказывается движку речи.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedTextField(

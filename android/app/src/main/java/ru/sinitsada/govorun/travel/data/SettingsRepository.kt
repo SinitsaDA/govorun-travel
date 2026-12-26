@@ -55,8 +55,31 @@ class SettingsRepository(context: Context) {
         updateSettings { s -> s.copy(customPlaces = s.customPlaces.filterNot { it.id == id }) }
     }
 
+    fun toggleFoodPreference(prefId: String) {
+        updateSettings { s ->
+            val next = if (prefId in s.activeFoodPrefIds) {
+                s.activeFoodPrefIds - prefId
+            } else {
+                s.activeFoodPrefIds + prefId
+            }
+            s.copy(activeFoodPrefIds = next)
+        }
+    }
+
     fun addDialogueMessage(msg: DialogueMessage) {
         val next = (_dialogue.value + msg).takeLast(maxMessages)
+        _dialogue.value = next
+        writeAtomic(dialogueFile, json.encodeToString(next))
+    }
+
+    fun replaceDialogueMessage(msg: DialogueMessage) {
+        val next = _dialogue.value.map { if (it.id == msg.id) msg else it }
+        _dialogue.value = next
+        writeAtomic(dialogueFile, json.encodeToString(next))
+    }
+
+    fun deleteDialogueMessage(id: String) {
+        val next = _dialogue.value.filterNot { it.id == id }
         _dialogue.value = next
         writeAtomic(dialogueFile, json.encodeToString(next))
     }

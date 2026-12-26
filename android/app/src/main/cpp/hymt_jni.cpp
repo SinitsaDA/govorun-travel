@@ -163,10 +163,10 @@ Java_ru_sinitsada_govorun_travel_translate_HyMtNative_nativeLoadModel(
 
     g_batch = common_batch(g_context);
 
-    // Low temperature for faithful, deterministic travel translations
+    // Low-variance sampling tailored for Hy-MT3-1.8B faithful travel translations
     common_params_sampling sparams;
-    sparams.temp = 0.15f;
-    sparams.top_p = 0.85f;
+    sparams.temp = 0.20f;
+    sparams.top_p = 0.60f;
     sparams.top_k = 20;
     sparams.penalty_repeat = 1.05f;
     g_sampler = common_sampler_init(g_model, sparams);

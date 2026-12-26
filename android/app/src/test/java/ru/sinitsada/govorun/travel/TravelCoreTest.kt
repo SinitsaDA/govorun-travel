@@ -6,39 +6,89 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import ru.sinitsada.govorun.travel.asr.HandsFreePolicy
+import ru.sinitsada.govorun.travel.asr.LidDetectionResult
 import ru.sinitsada.govorun.travel.data.ModelSecurity
 import ru.sinitsada.govorun.travel.data.OfflineModelManager
 import ru.sinitsada.govorun.travel.data.SanyaPhrasebook
+import ru.sinitsada.govorun.travel.model.TranslationStyle
 import ru.sinitsada.govorun.travel.model.TravelLanguage
+import ru.sinitsada.govorun.travel.model.TravelSettings
+import ru.sinitsada.govorun.travel.ocr.MenuPriceParser
 import ru.sinitsada.govorun.travel.translate.HyMtPromptBuilder
 import java.io.File
 
 class TravelCoreTest {
 
     @Test
-    fun hyMtPromptFollowsOfficialTemplate() {
+    fun hyMt3PromptFollowsOfficialTemplateWithStyleAndGlossary() {
         val ruToZh = HyMtPromptBuilder.buildTranslationPrompt(
             text = "Без острого, пожалуйста",
             sourceLang = TravelLanguage.RU,
-            targetLang = TravelLanguage.ZH
+            targetLang = TravelLanguage.ZH,
+            style = TranslationStyle.CONCISE
         )
         assertTrue(ruToZh.startsWith("<｜hy_begin▁of▁sentence｜><｜hy_User｜>"))
         assertTrue(ruToZh.contains("将以下文本翻译为中文"))
         assertTrue(ruToZh.endsWith("<｜hy_Assistant｜>"))
 
-        val zhToRu = HyMtPromptBuilder.buildTranslationPrompt(
-            text = "请打表",
-            sourceLang = TravelLanguage.ZH,
-            targetLang = TravelLanguage.RU
+        val politeWithGlossary = HyMtPromptBuilder.buildTranslationPrompt(
+            text = "Довезите до Ялунвань",
+            sourceLang = TravelLanguage.RU,
+            targetLang = TravelLanguage.ZH,
+            style = TranslationStyle.POLITE,
+            glossary = listOf("Ялунвань" to "亚龙湾")
         )
-        assertTrue(zhToRu.contains("将以下文本翻译为俄语"))
-        assertTrue(zhToRu.endsWith("<｜hy_Assistant｜>"))
+        assertTrue(politeWithGlossary.contains("参考下面的翻译"))
+        assertTrue(politeWithGlossary.contains("Ялунвань 翻译成 亚龙湾"))
+        assertTrue(politeWithGlossary.contains("礼貌正式"))
+        assertTrue(politeWithGlossary.endsWith("<｜hy_Assistant｜>"))
+
+        val ocrPrompt = HyMtPromptBuilder.buildMenuOcrPrompt("宫保鸡丁 ¥48")
+        assertTrue(ocrPrompt.contains("OCR"))
+        assertTrue(ocrPrompt.endsWith("<｜hy_Assistant｜>"))
     }
 
     @Test
     fun hyMtOutputCleanerStripsSpecialMarkersAndQuotes() {
         val raw = "«不要辣»<｜hy_place▁holder▁no▁2｜>  "
         assertEquals("不要辣", HyMtPromptBuilder.cleanOutput(raw))
+    }
+
+    @Test
+    fun menuPriceParserExtractsYuanAmounts() {
+        assertEquals(68f, MenuPriceParser.extractYuanPrice("清蒸石斑鱼 ¥68") ?: 0f, 0.01f)
+        assertEquals(128.5f, MenuPriceParser.extractYuanPrice("大龙虾 ￥128.5/斤") ?: 0f, 0.01f)
+        assertEquals(45f, MenuPriceParser.extractYuanPrice("海南鸡饭 45元") ?: 0f, 0.01f)
+        assertEquals(30f, MenuPriceParser.extractYuanPrice("RMB 30 套餐") ?: 0f, 0.01f)
+        assertNull(MenuPriceParser.extractYuanPrice("不要辣 不要香菜"))
+    }
+
+    @Test
+    fun handsFreePolicyResolvesRuAndZhTurns() {
+        val sureZh = LidDetectionResult(TravelLanguage.ZH, probRu = 0.05f, probZh = 0.92f, probOther = 0.03f, speechSeconds = 1.1f)
+        assertEquals(TravelLanguage.ZH, HandsFreePolicy.resolveLanguage(sureZh, TravelLanguage.RU, isFinal = false))
+        assertEquals(TravelLanguage.ZH, HandsFreePolicy.shouldSwitchTranscriptEngine(TravelLanguage.RU, sureZh))
+
+        val unsure = LidDetectionResult(TravelLanguage.RU, probRu = 0.42f, probZh = 0.39f, probOther = 0.19f, speechSeconds = 0.5f)
+        assertNull(HandsFreePolicy.resolveLanguage(unsure, TravelLanguage.RU, isFinal = false))
+        assertEquals(TravelLanguage.ZH, HandsFreePolicy.resolveLanguage(unsure, TravelLanguage.RU, isFinal = true))
+        assertNull(HandsFreePolicy.shouldSwitchTranscriptEngine(TravelLanguage.RU, unsure))
+    }
+
+    @Test
+    fun settingsPresetsConfigureToggleGroupsCleanly() {
+        val minimal = TravelSettings().applyMinimalPreset()
+        assertFalse(minimal.enableQuickChips)
+        assertFalse(minimal.showQuickRepliesOnSignboard)
+
+        val battery = TravelSettings().applyBatteryPreset()
+        assertFalse(battery.enableWaveformAnimation)
+        assertEquals(5, battery.autoUnloadMinutes)
+
+        val full = minimal.applyFullPreset()
+        assertTrue(full.enableQuickChips)
+        assertTrue(full.enableInteractiveMenuOverlay)
     }
 
     @Test
@@ -54,10 +104,12 @@ class TravelCoreTest {
     }
 
     @Test
-    fun modelSecurityValidatesUrlsAndPaths() {
-        assertTrue(ModelSecurity.isAllowedDownloadUrl(OfflineModelManager.HY_MT_SPEC.url))
-        assertTrue(ModelSecurity.isAllowedDownloadUrl(OfflineModelManager.TTS_ZH_SPEC.url))
-        assertTrue(ModelSecurity.isAllowedDownloadUrl(OfflineModelManager.TTS_RU_SPEC.url))
+    fun modelSecurityValidatesAllDownloadSpecsAndSha256() {
+        for (spec in OfflineModelManager.ALL_DOWNLOADABLE) {
+            assertTrue("Bad URL for ${spec.id}", ModelSecurity.isAllowedDownloadUrl(spec.url))
+            assertNotNull("Missing SHA-256 for ${spec.id}", spec.expectedSha256)
+            assertEquals("Invalid SHA-256 len for ${spec.id}", 64, spec.expectedSha256?.length)
+        }
         assertFalse(ModelSecurity.isAllowedDownloadUrl("http://huggingface.co/model.gguf"))
         assertFalse(ModelSecurity.isAllowedDownloadUrl("https://evil.example.com/model.gguf"))
 

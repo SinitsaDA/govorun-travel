@@ -4,26 +4,52 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
-import android.net.Uri
 import android.media.ExifInterface
+import android.net.Uri
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import ru.sinitsada.govorun.travel.model.NormalizedBox
 import java.io.File
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+data class RecognizedBlockItem(
+    val text: String,
+    val bounds: NormalizedBox?,
+    val detectedPriceYuan: Float?
+)
+
 data class RecognizedPhotoText(
     val previewBitmap: Bitmap,
-    val blocks: List<String>
+    val blocks: List<RecognizedBlockItem>
 )
+
+object MenuPriceParser {
+    private val pricePatterns = listOf(
+        Regex("[¥￥]\\s*(\\d+(?:[.,]\\d{1,2})?)"),
+        Regex("(?i)(?:RMB|CNY)\\s*(\\d+(?:[.,]\\d{1,2})?)"),
+        Regex("(\\d+(?:[.,]\\d{1,2})?)\\s*(?:元|块|￥|¥|/份|/斤)")
+    )
+
+    fun extractYuanPrice(text: String): Float? {
+        for (regex in pricePatterns) {
+            val match = regex.find(text) ?: continue
+            val value = match.groupValues[1].replace(',', '.').toFloatOrNull()
+            if (value != null && value in 0.5f..50_000f) {
+                return value
+            }
+        }
+        return null
+    }
+}
 
 /**
  * 100% offline Chinese + Latin OCR powered by bundled `com.google.mlkit:text-recognition-chinese:16.0.1`.
- * Works with ZERO Google Play Services and ZERO network connectivity in China.
+ * Returns normalized bounding boxes for interactive overlays + extracted CNY menu prices.
  */
 class PhotoOcrEngine(private val context: Context) {
     private val recognizer by lazy {
@@ -54,7 +80,10 @@ class PhotoOcrEngine(private val context: Context) {
                 }
         }
 
-        // Group blocks sorted top-to-bottom, left-to-right (ideal for Chinese restaurant menus)
+        val w = bitmap.width.toFloat().coerceAtLeast(1f)
+        val h = bitmap.height.toFloat().coerceAtLeast(1f)
+        val seen = HashSet<String>()
+
         val sortedBlocks = visionText.textBlocks
             .sortedWith(compareBy<com.google.mlkit.vision.text.Text.TextBlock> {
                 (it.boundingBox?.top ?: 0) / 48
@@ -68,9 +97,22 @@ class PhotoOcrEngine(private val context: Context) {
                     .filter { it.isNotEmpty() }
                     .joinToString(" ")
                     .trim()
-                text.takeIf { it.isNotEmpty() }
+                if (text.isEmpty() || !seen.add(text)) return@mapNotNull null
+
+                val box = block.boundingBox?.let { r ->
+                    NormalizedBox(
+                        left = (r.left / w).coerceIn(0f, 1f),
+                        top = (r.top / h).coerceIn(0f, 1f),
+                        right = (r.right / w).coerceIn(0f, 1f),
+                        bottom = (r.bottom / h).coerceIn(0f, 1f)
+                    )
+                }
+                RecognizedBlockItem(
+                    text = text,
+                    bounds = box,
+                    detectedPriceYuan = MenuPriceParser.extractYuanPrice(text)
+                )
             }
-            .distinct()
 
         RecognizedPhotoText(
             previewBitmap = bitmap,
