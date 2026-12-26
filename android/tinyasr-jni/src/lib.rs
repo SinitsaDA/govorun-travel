@@ -9,6 +9,8 @@ use tinyasr_core::{
     VadState, Word, lid,
 };
 
+const VAD_CHUNK_SIZE: usize = 512;
+
 struct EngineHandle {
     models: Models,
     big_cores: u32,
@@ -568,7 +570,7 @@ pub extern "system" fn Java_ru_sinitsada_govorun_travel_asr_TinyAsrNative_native
             let handle = Box::new(VadHandle {
                 vad,
                 state: VadState::new(),
-                remainder: Vec::with_capacity(tinyasr_core::vad::CHUNK),
+                remainder: Vec::with_capacity(VAD_CHUNK_SIZE),
             });
             Box::into_raw(handle) as jlong
         }
@@ -615,7 +617,7 @@ pub extern "system" fn Java_ru_sinitsada_govorun_travel_asr_TinyAsrNative_native
     let handle = unsafe { &mut *(vad_handle as *mut VadHandle) };
     handle.remainder.extend_from_slice(&pcm);
 
-    let chunk_size = tinyasr_core::vad::CHUNK;
+    let chunk_size = VAD_CHUNK_SIZE;
     let mut max_prob = 0.0f32;
     let mut offset = 0usize;
     while offset + chunk_size <= handle.remainder.len() {
@@ -801,7 +803,7 @@ mod tests {
             let vad_bytes = fs::read(vad_path).expect("VAD should read");
             let vad = Vad::from_onnx(&vad_bytes).expect("VAD should parse");
             let mut st = VadState::new();
-            let p = vad.chunk(&mut st, &vec![0.0f32; tinyasr_core::vad::CHUNK]);
+            let p = vad.chunk(&mut st, &vec![0.0f32; VAD_CHUNK_SIZE]);
             assert!((0.0..=1.0).contains(&p));
 
             if std::path::Path::new(lid_path).exists() {
