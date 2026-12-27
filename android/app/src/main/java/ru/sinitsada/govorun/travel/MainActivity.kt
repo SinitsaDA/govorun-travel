@@ -237,7 +237,7 @@ class MainActivity : ComponentActivity() {
                                 icon = {
                                     BadgedBox(
                                         badge = {
-                                            if (updateState.availableRelease != null) {
+                                            if (updateState.availableRelease != null || assetsState.remoteAsrUpdates.isNotEmpty()) {
                                                 Badge()
                                             }
                                         }
@@ -390,44 +390,84 @@ class MainActivity : ComponentActivity() {
                                 selfTestLog = testLog,
                                 micTestActive = mTestActive,
                                 onCheckUpdates = {
-                                    lifecycleScope.launch {
+                                    app.appScope.launch {
                                         app.appUpdater.checkForUpdates(
+                                            offlineOnly = settings.offlineOnlyMode,
+                                            silent = false
+                                        )
+                                        app.modelManager.checkAsrModelUpdates(
                                             offlineOnly = settings.offlineOnlyMode,
                                             silent = false
                                         )
                                     }
                                 },
                                 onInstallUpdate = { rel ->
-                                    lifecycleScope.launch {
+                                    app.appScope.launch {
                                         app.appUpdater.downloadAndInstall(rel, settings.offlineOnlyMode)
                                     }
                                 },
+                                onUpdateAsrModel = { update ->
+                                    app.appScope.launch {
+                                        val ok = app.modelManager.downloadAndInstallAsrUpdate(
+                                            update = update,
+                                            offlineOnly = settings.offlineOnlyMode,
+                                            validatePair = { asr, vad -> app.dualAsr.validatePair(asr, vad) }
+                                        )
+                                        if (ok) {
+                                            app.dualAsr.loadBothIfAvailable(forceReload = true)
+                                        }
+                                    }
+                                },
+                                onRetryBlockedAsset = { spec ->
+                                    app.appScope.launch {
+                                        when (spec.id) {
+                                            OfflineModelManager.HY_MT_SPEC.id -> {
+                                                app.modelManager.clearNativeLoadGuard("hymt")
+                                                app.translator.ensureLoaded(forceReload = true)
+                                            }
+                                            OfflineModelManager.TTS_ZH_SPEC.id -> {
+                                                app.modelManager.clearNativeLoadGuard(spec.id)
+                                                app.tts.reloadLanguage(TravelLanguage.ZH)
+                                            }
+                                            OfflineModelManager.TTS_RU_SPEC.id -> {
+                                                app.modelManager.clearNativeLoadGuard(spec.id)
+                                                app.tts.reloadLanguage(TravelLanguage.RU)
+                                            }
+                                        }
+                                    }
+                                },
                                 onDownloadAll = {
-                                    lifecycleScope.launch {
+                                    app.appScope.launch {
                                         val ok = app.modelManager.downloadAllMissing(settings.offlineOnlyMode)
                                         if (ok) {
-                                            app.tts.warmUpSherpaIfAvailable()
-                                            app.translator.ensureLoaded()
+                                            app.tts.reloadLanguage(TravelLanguage.ZH)
+                                            app.tts.reloadLanguage(TravelLanguage.RU)
+                                            app.translator.ensureLoaded(forceReload = true)
                                         }
                                     }
                                 },
                                 onDownloadOne = { spec ->
-                                    lifecycleScope.launch {
+                                    app.appScope.launch {
                                         val ok = app.modelManager.downloadAsset(spec, settings.offlineOnlyMode)
                                         if (ok) {
-                                            app.tts.warmUpSherpaIfAvailable()
-                                            if (spec.id == OfflineModelManager.HY_MT_SPEC.id) {
-                                                app.translator.ensureLoaded()
+                                            when (spec.id) {
+                                                OfflineModelManager.HY_MT_SPEC.id -> app.translator.ensureLoaded(forceReload = true)
+                                                OfflineModelManager.TTS_ZH_SPEC.id -> app.tts.reloadLanguage(TravelLanguage.ZH)
+                                                OfflineModelManager.TTS_RU_SPEC.id -> app.tts.reloadLanguage(TravelLanguage.RU)
                                             }
                                         }
                                     }
                                 },
                                 onCancelDownload = { app.modelManager.cancelActiveDownload() },
                                 onDeleteAsset = { spec ->
-                                    if (spec.id == OfflineModelManager.HY_MT_SPEC.id) {
-                                        app.translator.unload()
+                                    app.appScope.launch {
+                                        when (spec.id) {
+                                            OfflineModelManager.HY_MT_SPEC.id -> app.translator.unloadAndAwait()
+                                            OfflineModelManager.TTS_ZH_SPEC.id -> app.tts.unloadLanguage(TravelLanguage.ZH)
+                                            OfflineModelManager.TTS_RU_SPEC.id -> app.tts.unloadLanguage(TravelLanguage.RU)
+                                        }
+                                        app.modelManager.deleteAsset(spec)
                                     }
-                                    app.modelManager.deleteAsset(spec)
                                 },
                                 onDeleteLegacyModels = {
                                     val freedBytes = app.modelManager.deleteLegacyModels()
@@ -501,6 +541,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         refreshPermissions()
         app.modelManager.refreshStatus()
+        app.appUpdater.retryPendingInstallIfPermitted()
     }
 
     override fun onStop() {

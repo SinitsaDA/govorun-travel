@@ -2,22 +2,62 @@ package ru.sinitsada.govorun.travel.data
 
 import android.content.Context
 import android.os.StatFs
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import ru.sinitsada.govorun.travel.BuildConfig
 import ru.sinitsada.govorun.travel.model.OfflineAssetSpec
 import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
+
+@Serializable
+data class AsrRemoteUpdate(
+    val id: String,
+    val fileName: String,
+    val unpackedName: String,
+    val sizeBytes: Long,
+    val sha: String,
+    val downloadUrl: String
+)
+
+@Serializable
+private data class BundledAsrBuildInfo(
+    val tinyasrCommit: String = ModelSecurity.PINNED_TINYASR_COMMIT,
+    val bundledRuModelSha: String? = null,
+    val bundledZhModelSha: String? = null,
+    val bundledVadSha: String? = null,
+    val bundledLidSha: String? = null
+)
+
+@Serializable
+private data class InstalledAsrEntry(
+    val sha: String? = null,
+    val isBundled: Boolean = true
+)
+
+@Serializable
+private data class AsrManifest(
+    val installed: Map<String, InstalledAsrEntry> = emptyMap(),
+    val remoteUpdates: List<AsrRemoteUpdate> = emptyList(),
+    val lastCheckedAtMs: Long = 0L
+)
 
 data class TtsModelPaths(
     val modelOnnx: String,
@@ -33,9 +73,13 @@ data class OfflineAssetsState(
     val vadReady: Boolean = false,
     val lidReady: Boolean = false,
     val hyMtReady: Boolean = false,
-    val legacyHyMt15Present: Boolean = false,
+    val legacyModelsPresent: Boolean = false,
     val ttsZhReady: Boolean = false,
     val ttsRuReady: Boolean = false,
+    val blockedNativeKeys: Set<String> = emptySet(),
+    val remoteAsrUpdates: List<AsrRemoteUpdate> = emptyList(),
+    val isCheckingAsrUpdates: Boolean = false,
+    val asrUpdateBanner: String? = null,
     val freeStorageBytes: Long = 0L,
     val activeDownloadId: String? = null,
     val activeDownloadTitle: String? = null,
@@ -55,16 +99,24 @@ data class OfflineAssetsState(
 
 /**
  * Manages all 100% offline assets:
- *  - Bundled in APK: tinyasr RU (`en-ru-uk.tzf`), ZH (`zh.tzf`), `silero_vad.onnx`, `tinylid.bin`, ML Kit Chinese OCR
+ *  - Bundled in APK (and safely updatable from pinned tinyasr commit): `en-ru-uk.tzf`, `zh.tzf`, `silero_vad.onnx`, `tinylid.bin`
  *  - Downloaded once before the trip (Wi-Fi), ALL SHA-256 verified:
- *      1. Tencent Hy-MT3-1.8B Q4_K_M GGUF (~1.35 GB, better OCR & terminology than HY-MT1.5)
- *      2. Sherpa-ONNX Piper int8 Chinese voice (`vits-piper-zh_CN-xiao_ya-medium-int8`, ~13 MB vs 64 MB)
- *      3. Sherpa-ONNX Piper int8 Russian voice (`vits-piper-ru_RU-irina-medium-int8`, ~20 MB vs 64 MB)
+ *      1. Tencent Hy-MT3-1.8B Q4_K_M GGUF (~1.35 GB)
+ *      2. Sherpa-ONNX Piper int8 Chinese voice (`vits-piper-zh_CN-xiao_ya-medium-int8`, ~13 MB)
+ *      3. Sherpa-ONNX Piper int8 Russian voice (`vits-piper-ru_RU-irina-medium-int8`, ~20 MB)
  */
 class OfflineModelManager(private val context: Context) {
 
     companion object {
         private const val LEGACY_HY_MT_15_FILE = "HY-MT1.5-1.8B-Q4_K_M.gguf"
+        private const val CRASH_GUARD_THRESHOLD = 2
+
+        private val TRACKED_ASR_FILES = listOf(
+            "en-ru-uk" to "en-ru-uk.tzf",
+            "zh" to "zh.tzf",
+            "silero_vad" to "silero_vad.onnx",
+            "tinylid" to "tinylid.bin"
+        )
 
         val HY_MT_SPEC = OfflineAssetSpec(
             id = "hymt3_q4km",
@@ -106,9 +158,16 @@ class OfflineModelManager(private val context: Context) {
         val ALL_DOWNLOADABLE = listOf(HY_MT_SPEC, TTS_ZH_SPEC, TTS_RU_SPEC)
     }
 
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
     val asrDir: File = File(context.filesDir, "asr_models").apply { mkdirs() }
     val translateDir: File = File(context.filesDir, "translate_models").apply { mkdirs() }
     val ttsDir: File = File(context.filesDir, "tts_models").apply { mkdirs() }
+    private val asrManifestFile: File = File(asrDir, "manifest.json")
+
+    private val manifestLock = Any()
+    private val buildInfo: BundledAsrBuildInfo = loadBuildInfo()
+    private var asrManifest: AsrManifest = loadAsrManifest()
 
     private val _state = MutableStateFlow(OfflineAssetsState())
     val state: StateFlow<OfflineAssetsState> = _state.asStateFlow()
@@ -117,14 +176,62 @@ class OfflineModelManager(private val context: Context) {
     private var cancelRequested = false
 
     init {
+        pruneOldGuardFiles()
+        _state.value = _state.value.copy(remoteAsrUpdates = asrManifest.remoteUpdates)
         refreshStatus()
     }
 
+    private fun loadBuildInfo(): BundledAsrBuildInfo = runCatching {
+        context.assets.open("TinyASRBuildInfo.json").bufferedReader(Charsets.UTF_8).use {
+            json.decodeFromString<BundledAsrBuildInfo>(it.readText())
+        }
+    }.getOrDefault(BundledAsrBuildInfo())
+
+    private fun bundledShaFor(id: String): String? = when (id) {
+        "en-ru-uk" -> buildInfo.bundledRuModelSha
+        "zh" -> buildInfo.bundledZhModelSha
+        "silero_vad" -> buildInfo.bundledVadSha
+        "tinylid" -> buildInfo.bundledLidSha
+        else -> null
+    }
+
+    private fun loadAsrManifest(): AsrManifest {
+        if (!asrManifestFile.exists()) return AsrManifest()
+        return runCatching {
+            json.decodeFromString<AsrManifest>(asrManifestFile.readText())
+        }.getOrDefault(AsrManifest())
+    }
+
+    private fun saveAsrManifestLocked() {
+        runCatching {
+            val payload = json.encodeToString(asrManifest)
+            val tmp = File(asrDir, "manifest.json.tmp")
+            tmp.writeText(payload)
+            if (!tmp.renameTo(asrManifestFile)) {
+                asrManifestFile.writeText(payload)
+                tmp.delete()
+            }
+        }
+    }
+
     suspend fun ensureBundledAsrExtracted() = withContext(Dispatchers.IO) {
-        val bundled = listOf("en-ru-uk.tzf", "zh.tzf", "silero_vad.onnx", "tinylid.bin")
-        for (name in bundled) {
+        for ((id, name) in TRACKED_ASR_FILES) {
             val target = File(asrDir, name)
-            if (target.exists() && target.length() > 1024) continue
+            val bundledSha = bundledShaFor(id)
+            val entry = synchronized(manifestLock) { asrManifest.installed[id] }
+            val needsOverwrite = bundledSha != null && entry != null &&
+                entry.isBundled && !bundledSha.equals(entry.sha, ignoreCase = true)
+            if (target.exists() && target.length() > 1024 && !needsOverwrite) {
+                if (entry == null && bundledSha != null) {
+                    synchronized(manifestLock) {
+                        val next = asrManifest.installed.toMutableMap()
+                        next[id] = InstalledAsrEntry(sha = bundledSha, isBundled = true)
+                        asrManifest = asrManifest.copy(installed = next)
+                        saveAsrManifestLocked()
+                    }
+                }
+                continue
+            }
             val tmp = File(asrDir, "$name.tmp-${UUID.randomUUID()}")
             try {
                 context.assets.open("models/$name").use { input ->
@@ -133,10 +240,15 @@ class OfflineModelManager(private val context: Context) {
                     }
                 }
                 if (tmp.exists() && tmp.length() > 1024) {
-                    if (target.exists()) target.delete()
                     if (!tmp.renameTo(target)) {
                         tmp.copyTo(target, overwrite = true)
                         tmp.delete()
+                    }
+                    synchronized(manifestLock) {
+                        val next = asrManifest.installed.toMutableMap()
+                        next[id] = InstalledAsrEntry(sha = bundledSha, isBundled = true)
+                        asrManifest = asrManifest.copy(installed = next)
+                        saveAsrManifestLocked()
                     }
                 }
             } catch (_: Throwable) {
@@ -148,16 +260,187 @@ class OfflineModelManager(private val context: Context) {
         refreshStatus()
     }
 
+    suspend fun checkAsrModelUpdates(offlineOnly: Boolean, silent: Boolean = false) = withContext(Dispatchers.IO) {
+        if (offlineOnly) return@withContext
+        if (_state.value.isCheckingAsrUpdates) return@withContext
+
+        _state.value = _state.value.copy(isCheckingAsrUpdates = true)
+        try {
+            val refCommit = buildInfo.tinyasrCommit.takeIf { it.length >= 7 } ?: ModelSecurity.PINNED_TINYASR_COMMIT
+            val apiUrl = "https://api.github.com/repos/dkaraush/tinyasr/contents/models?ref=$refCommit"
+            val body = fetchTextHttps(apiUrl)
+            val items = json.parseToJsonElement(body).jsonArray
+            val trackedByGz = TRACKED_ASR_FILES.associate { (id, unpacked) -> "$unpacked.gz" to (id to unpacked) }
+            val updates = mutableListOf<AsrRemoteUpdate>()
+
+            for (el in items) {
+                val obj = el.jsonObject
+                val name = obj["name"]?.jsonPrimitive?.content.orEmpty()
+                val mapping = trackedByGz[name] ?: continue
+                val (id, unpacked) = mapping
+                val sha = obj["sha"]?.jsonPrimitive?.content.orEmpty()
+                val dl = obj["download_url"]?.jsonPrimitive?.content.orEmpty()
+                val size = obj["size"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+                if (!ModelSecurity.isValidSha1Hex(sha) || !ModelSecurity.isAllowedDownloadUrl(dl)) continue
+
+                val localSha = synchronized(manifestLock) {
+                    asrManifest.installed[id]?.sha ?: bundledShaFor(id)
+                }
+                if (localSha.isNullOrBlank() || !localSha.equals(sha, ignoreCase = true)) {
+                    updates.add(
+                        AsrRemoteUpdate(
+                            id = id,
+                            fileName = name,
+                            unpackedName = unpacked,
+                            sizeBytes = size,
+                            sha = sha,
+                            downloadUrl = dl
+                        )
+                    )
+                }
+            }
+
+            synchronized(manifestLock) {
+                asrManifest = asrManifest.copy(
+                    remoteUpdates = updates,
+                    lastCheckedAtMs = System.currentTimeMillis()
+                )
+                saveAsrManifestLocked()
+            }
+            _state.value = _state.value.copy(
+                remoteAsrUpdates = updates,
+                asrUpdateBanner = when {
+                    updates.isNotEmpty() -> "Доступны обновления моделей речи (${updates.size})."
+                    !silent -> "Модели речи RU/ZH/VAD/LID актуальны (ABI v9)."
+                    else -> null
+                }
+            )
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            if (!silent) {
+                _state.value = _state.value.copy(
+                    asrUpdateBanner = "Не удалось проверить обновления моделей речи."
+                )
+            }
+        } finally {
+            _state.value = _state.value.copy(isCheckingAsrUpdates = false)
+        }
+    }
+
+    suspend fun downloadAndInstallAsrUpdate(
+        update: AsrRemoteUpdate,
+        offlineOnly: Boolean,
+        validatePair: suspend (File, File) -> Unit
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (offlineOnly) {
+            _state.value = _state.value.copy(lastError = "Режим «Полностью офлайн» активен.")
+            return@withContext false
+        }
+        if (_state.value.activeDownloadId != null) return@withContext false
+        if (!ModelSecurity.isValidSha1Hex(update.sha) || !ModelSecurity.isAllowedDownloadUrl(update.downloadUrl)) {
+            _state.value = _state.value.copy(lastError = "Недоверенный адрес или хэш модели.")
+            return@withContext false
+        }
+        val finalTarget = ModelSecurity.safeChildFile(asrDir, update.unpackedName) ?: return@withContext false
+
+        cancelRequested = false
+        _state.value = _state.value.copy(
+            activeDownloadId = "asr_${update.id}",
+            activeDownloadTitle = "Модель речи ${update.id}",
+            downloadedBytes = 0L,
+            totalBytes = update.sizeBytes.coerceAtLeast(1L),
+            stageMessage = "Скачивание модели ${update.id}…",
+            lastError = null
+        )
+
+        val tmpGz = File(context.cacheDir, "asr-${update.id}-${UUID.randomUUID()}.gz.part")
+        val tmpUnpacked = File(asrDir, "${update.unpackedName}.stage-${UUID.randomUUID()}")
+        try {
+            downloadHttpsWithRedirects(
+                initialUrl = update.downloadUrl,
+                destFile = tmpGz,
+                fallbackTotal = update.sizeBytes,
+                maxBytes = ModelSecurity.MAX_MODEL_GZ_BYTES
+            )
+            if (cancelRequested) {
+                _state.value = _state.value.copy(lastError = "Загрузка отменена")
+                return@withContext false
+            }
+
+            _state.value = _state.value.copy(stageMessage = "Проверка целостности (Git SHA-1)…")
+            val actualSha = ModelSecurity.computeGitBlobSha1(tmpGz)
+            if (!actualSha.equals(update.sha, ignoreCase = true)) {
+                throw ModelSecurityException("Контрольная сумма модели ${update.id} не совпала.")
+            }
+
+            _state.value = _state.value.copy(stageMessage = "Распаковка модели ${update.id}…")
+            FileInputStream(tmpGz).use { input ->
+                ModelSecurity.gunzipWithLimit(input, tmpUnpacked, ModelSecurity.MAX_MODEL_UNPACKED_BYTES)
+            }
+
+            _state.value = _state.value.copy(stageMessage = "Проверка совместимости (ABI v9)…")
+            when (update.id) {
+                "silero_vad" -> {
+                    val asr = resolveRuAsrFile() ?: resolveZhAsrFile()
+                    if (asr != null) validatePair(asr, tmpUnpacked)
+                }
+                "en-ru-uk", "zh" -> {
+                    val vad = resolveVadFile()
+                    if (vad != null) validatePair(tmpUnpacked, vad)
+                }
+            }
+
+            if (!tmpUnpacked.renameTo(finalTarget)) {
+                tmpUnpacked.copyTo(finalTarget, overwrite = true)
+                tmpUnpacked.delete()
+            }
+
+            synchronized(manifestLock) {
+                val nextInstalled = asrManifest.installed.toMutableMap()
+                nextInstalled[update.id] = InstalledAsrEntry(sha = update.sha, isBundled = false)
+                val nextUpdates = asrManifest.remoteUpdates.filterNot { it.id == update.id }
+                asrManifest = asrManifest.copy(installed = nextInstalled, remoteUpdates = nextUpdates)
+                saveAsrManifestLocked()
+            }
+            _state.value = _state.value.copy(
+                remoteAsrUpdates = synchronized(manifestLock) { asrManifest.remoteUpdates },
+                asrUpdateBanner = "Модель «${update.id}» проверена и обновлена."
+            )
+            refreshStatus()
+            true
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            _state.value = _state.value.copy(
+                lastError = t.message ?: "Ошибка обновления модели ${update.id}"
+            )
+            false
+        } finally {
+            if (tmpGz.exists()) tmpGz.delete()
+            if (tmpUnpacked.exists()) tmpUnpacked.delete()
+            _state.value = _state.value.copy(
+                activeDownloadId = null,
+                activeDownloadTitle = null,
+                stageMessage = null
+            )
+            refreshStatus()
+        }
+    }
+
     fun resolveRuAsrFile(): File? = File(asrDir, "en-ru-uk.tzf").takeIf { it.exists() && it.length() > 1024 }
     fun resolveZhAsrFile(): File? = File(asrDir, "zh.tzf").takeIf { it.exists() && it.length() > 1024 }
     fun resolveVadFile(): File? = File(asrDir, "silero_vad.onnx").takeIf { it.exists() && it.length() > 1024 }
     fun resolveLidFile(): File? = File(asrDir, "tinylid.bin").takeIf { it.exists() && it.length() > 1024 }
 
     fun resolveHyMtFile(): File? =
-        File(translateDir, HY_MT_SPEC.fileName).takeIf { it.exists() && it.length() > 50_000_000L }
+        File(translateDir, HY_MT_SPEC.fileName).takeIf { it.exists() && it.length() > 500_000_000L }
 
     fun resolveLegacyHyMt15File(): File? =
         File(translateDir, LEGACY_HY_MT_15_FILE).takeIf { it.exists() && it.length() > 1_000_000L }
+
+    fun hasLegacyModels(): Boolean =
+        resolveLegacyHyMt15File() != null ||
+            File(ttsDir, "tts_zh").exists() ||
+            File(ttsDir, "tts_ru").exists()
 
     fun deleteLegacyModels(): Long {
         var freed = 0L
@@ -207,22 +490,49 @@ class OfflineModelManager(private val context: Context) {
         )
     }
 
-    // Native crash-loop guard: prevents repeated C++ abort/exit(-1) crashes on startup
+    // Native crash-loop guard: blocks only after CRASH_GUARD_THRESHOLD consecutive incomplete loads
+    // so a single force-stop during a slow first warmup never permanently disables a voice.
     private fun guardFile(key: String): File =
         File(context.noBackupFilesDir, "native_guard_${key}_v${BuildConfig.VERSION_CODE}.flag")
 
-    fun isNativeLoadBlockedByCrash(key: String): Boolean = guardFile(key).exists()
+    private fun pruneOldGuardFiles() {
+        runCatching {
+            val suffix = "_v${BuildConfig.VERSION_CODE}.flag"
+            context.noBackupFilesDir.listFiles()?.forEach { f ->
+                if (f.name.startsWith("native_guard_") && f.name.endsWith(".flag") && !f.name.endsWith(suffix)) {
+                    f.delete()
+                }
+            }
+        }
+    }
+
+    private fun guardCount(key: String): Int = runCatching {
+        val f = guardFile(key)
+        if (!f.exists()) 0 else f.readText().trim().toIntOrNull() ?: CRASH_GUARD_THRESHOLD
+    }.getOrDefault(0)
+
+    fun isNativeLoadBlockedByCrash(key: String): Boolean = guardCount(key) >= CRASH_GUARD_THRESHOLD
 
     fun markNativeLoadStarted(key: String) {
-        runCatching { guardFile(key).writeText(System.currentTimeMillis().toString()) }
+        runCatching {
+            val next = guardCount(key) + 1
+            guardFile(key).writeText(next.toString())
+            refreshStatus()
+        }
     }
 
     fun markNativeLoadSucceeded(key: String) {
-        runCatching { guardFile(key).delete() }
+        runCatching {
+            guardFile(key).delete()
+            refreshStatus()
+        }
     }
 
     fun clearNativeLoadGuard(key: String) {
-        runCatching { guardFile(key).delete() }
+        runCatching {
+            guardFile(key).delete()
+            refreshStatus()
+        }
     }
 
     fun computeFreeStorageBytes(): Long = runCatching {
@@ -238,15 +548,21 @@ class OfflineModelManager(private val context: Context) {
     }
 
     fun refreshStatus() {
+        val blocked = mutableSetOf<String>()
+        if (isNativeLoadBlockedByCrash("hymt")) blocked.add(HY_MT_SPEC.id)
+        if (isNativeLoadBlockedByCrash(TTS_ZH_SPEC.id)) blocked.add(TTS_ZH_SPEC.id)
+        if (isNativeLoadBlockedByCrash(TTS_RU_SPEC.id)) blocked.add(TTS_RU_SPEC.id)
+
         _state.value = _state.value.copy(
             asrRuReady = resolveRuAsrFile() != null,
             asrZhReady = resolveZhAsrFile() != null,
             vadReady = resolveVadFile() != null,
             lidReady = resolveLidFile() != null,
             hyMtReady = resolveHyMtFile() != null,
-            legacyHyMt15Present = resolveLegacyHyMt15File() != null,
+            legacyModelsPresent = hasLegacyModels(),
             ttsZhReady = resolveTtsPaths(TTS_ZH_SPEC) != null,
             ttsRuReady = resolveTtsPaths(TTS_RU_SPEC) != null,
+            blockedNativeKeys = blocked,
             freeStorageBytes = computeFreeStorageBytes()
         )
     }
@@ -289,6 +605,7 @@ class OfflineModelManager(private val context: Context) {
             )
             return@withContext false
         }
+        if (_state.value.activeDownloadId != null) return@withContext false
         if (!ModelSecurity.isAllowedDownloadUrl(spec.url)) {
             _state.value = _state.value.copy(lastError = "Недоверенный адрес загрузки: ${spec.url}")
             return@withContext false
@@ -305,7 +622,9 @@ class OfflineModelManager(private val context: Context) {
         )
 
         val candidateUrls = listOf(spec.url) + spec.mirrorUrls
-        val tmpDownload = File(context.cacheDir, "${spec.id}-${UUID.randomUUID()}.part")
+        val maxBytes = if (spec.isTarBz2) ModelSecurity.MAX_TTS_ARCHIVE_BYTES else ModelSecurity.MAX_GGUF_BYTES
+        val stageParent = if (spec.isTarBz2) context.cacheDir else translateDir
+        val tmpDownload = File(stageParent, "${spec.id}-${UUID.randomUUID()}.part")
         try {
             var lastErr: Throwable? = null
             var downloaded = false
@@ -314,10 +633,11 @@ class OfflineModelManager(private val context: Context) {
                 if (!ModelSecurity.isAllowedDownloadUrl(url)) continue
                 try {
                     if (tmpDownload.exists()) tmpDownload.delete()
-                    downloadHttpsWithRedirects(url, tmpDownload, spec.expectedBytes)
+                    downloadHttpsWithRedirects(url, tmpDownload, spec.expectedBytes, maxBytes)
                     downloaded = true
                     break
                 } catch (err: Throwable) {
+                    if (err is CancellationException) throw err
                     lastErr = err
                 }
             }
@@ -339,35 +659,42 @@ class OfflineModelManager(private val context: Context) {
             }
 
             if (spec.isTarBz2) {
-                clearNativeLoadGuard(spec.id)
                 _state.value = _state.value.copy(stageMessage = "Распаковка голоса…")
                 val destDir = File(ttsDir, spec.fileName)
                 val stagingDir = File(ttsDir, "${spec.fileName}.staging-${UUID.randomUUID()}")
+                val backupDir = File(ttsDir, "${spec.fileName}.old-${UUID.randomUUID()}")
                 stagingDir.mkdirs()
                 try {
                     extractTarBz2Safely(tmpDownload, stagingDir)
-                    if (destDir.exists()) destDir.deleteRecursively()
+                    val hadOld = destDir.exists()
+                    if (hadOld) destDir.renameTo(backupDir)
                     if (!stagingDir.renameTo(destDir)) {
                         stagingDir.copyRecursively(destDir, overwrite = true)
                         stagingDir.deleteRecursively()
                     }
+                    if (backupDir.exists()) backupDir.deleteRecursively()
                 } catch (t: Throwable) {
                     stagingDir.deleteRecursively()
+                    if (!destDir.exists() && backupDir.exists()) {
+                        backupDir.renameTo(destDir)
+                    }
                     throw t
                 }
+                clearNativeLoadGuard(spec.id)
             } else {
-                clearNativeLoadGuard("hymt")
                 val dest = File(translateDir, spec.fileName)
-                if (dest.exists()) dest.delete()
                 if (!tmpDownload.renameTo(dest)) {
+                    if (dest.exists()) dest.delete()
                     tmpDownload.copyTo(dest, overwrite = true)
                     tmpDownload.delete()
                 }
+                clearNativeLoadGuard("hymt")
             }
 
             refreshStatus()
             true
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             _state.value = _state.value.copy(
                 lastError = t.message ?: "Ошибка загрузки ${spec.title}"
             )
@@ -386,13 +713,67 @@ class OfflineModelManager(private val context: Context) {
     fun deleteAsset(spec: OfflineAssetSpec) {
         if (spec.isTarBz2) {
             File(ttsDir, spec.fileName).deleteRecursively()
+            clearNativeLoadGuard(spec.id)
         } else {
             File(translateDir, spec.fileName).delete()
+            clearNativeLoadGuard("hymt")
         }
         refreshStatus()
     }
 
-    private fun downloadHttpsWithRedirects(initialUrl: String, destFile: File, fallbackTotal: Long) {
+    private fun fetchTextHttps(initialUrl: String): String {
+        var currentUrl = initialUrl
+        var redirects = 0
+        while (redirects < 6) {
+            if (!ModelSecurity.isAllowedDownloadUrl(currentUrl)) {
+                throw ModelSecurityException("Неразрешённый адрес: $currentUrl")
+            }
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 15_000
+                readTimeout = 20_000
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("User-Agent", "GovorunTravel-Android/${BuildConfig.VERSION_NAME}")
+            }
+            try {
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val loc = conn.getHeaderField("Location") ?: throw IllegalStateException("Пустой редирект")
+                    currentUrl = URL(URL(currentUrl), loc).toString()
+                    redirects++
+                    continue
+                }
+                if (code != HttpURLConnection.HTTP_OK) {
+                    throw IllegalStateException("HTTP $code")
+                }
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                var total = 0
+                conn.inputStream.use { input ->
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > ModelSecurity.MAX_TEXT_BYTES) {
+                            throw ModelSecurityException("Ответ сервера превышает лимит безопасности.")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                }
+                return out.toString(Charsets.UTF_8.name())
+            } finally {
+                conn.disconnect()
+            }
+        }
+        throw IllegalStateException("Слишком много редиректов")
+    }
+
+    private fun downloadHttpsWithRedirects(
+        initialUrl: String,
+        destFile: File,
+        fallbackTotal: Long,
+        maxBytes: Long
+    ) {
         var currentUrl = initialUrl
         var redirects = 0
         while (redirects < 6) {
@@ -403,7 +784,7 @@ class OfflineModelManager(private val context: Context) {
                 instanceFollowRedirects = false
                 connectTimeout = 20_000
                 readTimeout = 30_000
-                setRequestProperty("User-Agent", "GovorunTravel-Android/2.0")
+                setRequestProperty("User-Agent", "GovorunTravel-Android/${BuildConfig.VERSION_NAME}")
             }
             try {
                 val code = conn.responseCode
@@ -418,7 +799,11 @@ class OfflineModelManager(private val context: Context) {
                     throw IllegalStateException("Сервер вернул код HTTP $code")
                 }
 
-                val contentLen = conn.contentLengthLong.takeIf { it > 0L } ?: fallbackTotal
+                val rawLen = conn.contentLengthLong
+                if (rawLen > maxBytes) {
+                    throw ModelSecurityException("Размер скачиваемого файла превышает лимит безопасности.")
+                }
+                val contentLen = rawLen.takeIf { it > 0L } ?: fallbackTotal
                 _state.value = _state.value.copy(totalBytes = contentLen, downloadedBytes = 0L)
 
                 conn.inputStream.use { input ->
@@ -431,7 +816,7 @@ class OfflineModelManager(private val context: Context) {
                             val n = input.read(buf)
                             if (n <= 0) break
                             copied += n
-                            if (copied > ModelSecurity.MAX_GGUF_BYTES) {
+                            if (copied > maxBytes) {
                                 throw ModelSecurityException("Размер скачиваемого файла превышает лимит безопасности.")
                             }
                             out.write(buf, 0, n)

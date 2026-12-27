@@ -27,3 +27,10 @@
 -keepclasseswithmembers class ru.sinitsada.govorun.travel.model.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+-keep,includedescriptorclasses class ru.sinitsada.govorun.travel.data.**$$serializer { *; }
+-keepclassmembers class ru.sinitsada.govorun.travel.data.** {
+    *** Companion;
+}
+-keepclasseswithmembers class ru.sinitsada.govorun.travel.data.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}

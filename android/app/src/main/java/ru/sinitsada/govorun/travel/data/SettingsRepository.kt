@@ -107,7 +107,6 @@ class SettingsRepository(context: Context) {
         runCatching {
             val tmp = File(target.parentFile, "${target.name}.tmp")
             tmp.writeText(content)
-            if (target.exists()) target.delete()
             if (!tmp.renameTo(target)) {
                 tmp.copyTo(target, overwrite = true)
                 tmp.delete()

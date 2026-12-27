@@ -4,9 +4,12 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import ru.sinitsada.govorun.travel.data.OfflineModelManager
 import ru.sinitsada.govorun.travel.model.TravelLanguage
+import java.io.File
 import java.util.concurrent.Executors
 
 data class DualAsrState(
@@ -51,14 +54,14 @@ class DualAsrManager(private val modelManager: OfflineModelManager) {
     @Volatile
     private var activeLang: TravelLanguage? = null
 
+    private val loadMutex = Mutex()
     private val _state = MutableStateFlow(DualAsrState())
     val state: StateFlow<DualAsrState> = _state.asStateFlow()
 
     val ruLiveTranscript: StateFlow<LiveTranscript> = ruEngine.liveTranscript
     val zhLiveTranscript: StateFlow<LiveTranscript> = zhEngine.liveTranscript
 
-    suspend fun loadBothIfAvailable() {
-        if (_state.value.isLoading) return
+    suspend fun loadBothIfAvailable(forceReload: Boolean = false) = loadMutex.withLock {
         _state.value = _state.value.copy(isLoading = true, error = null)
         try {
             val vadFile = modelManager.resolveVadFile()
@@ -67,17 +70,25 @@ class DualAsrManager(private val modelManager: OfflineModelManager) {
             val zhFile = modelManager.resolveZhAsrFile()
             val lidFile = modelManager.resolveLidFile()
 
-            if (ruFile != null && !ruEngine.isReady.value) {
+            if (ruFile != null && (forceReload || !ruEngine.isReady.value)) {
                 ruEngine.load(ruFile, vadFile)
             }
-            if (zhFile != null && !zhEngine.isReady.value) {
+            if (zhFile != null && (forceReload || !zhEngine.isReady.value)) {
                 zhEngine.load(zhFile, vadFile)
             }
             withContext(auxDispatcher) {
+                if (forceReload && vadHandle != 0L) {
+                    TinyAsrNative.nativeVadFree(vadHandle)
+                    vadHandle = 0L
+                }
                 if (vadHandle == 0L) {
                     vadHandle = runCatching {
                         TinyAsrNative.nativeVadLoad(vadFile.absolutePath)
                     }.getOrDefault(0L)
+                }
+                if (forceReload && lidHandle != 0L) {
+                    TinyAsrNative.nativeLidFree(lidHandle)
+                    lidHandle = 0L
                 }
                 if (lidFile != null && lidHandle == 0L) {
                     lidHandle = runCatching {
@@ -103,6 +114,10 @@ class DualAsrManager(private val modelManager: OfflineModelManager) {
                 error = t.message ?: "Ошибка загрузки распознавания речи"
             )
         }
+    }
+
+    suspend fun validatePair(asrFile: File, vadFile: File) {
+        ruEngine.validatePair(asrFile, vadFile)
     }
 
     suspend fun startListening(language: TravelLanguage, contextPhrases: List<String> = emptyList()) {

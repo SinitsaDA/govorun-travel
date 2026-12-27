@@ -52,6 +52,7 @@ import ru.sinitsada.govorun.travel.BuildConfig
 import ru.sinitsada.govorun.travel.asr.DualAsrState
 import ru.sinitsada.govorun.travel.data.AppReleaseInfo
 import ru.sinitsada.govorun.travel.data.AppUpdateState
+import ru.sinitsada.govorun.travel.data.AsrRemoteUpdate
 import ru.sinitsada.govorun.travel.data.OfflineAssetsState
 import ru.sinitsada.govorun.travel.data.OfflineModelManager
 import ru.sinitsada.govorun.travel.model.MicInputMode
@@ -77,6 +78,8 @@ fun ReadinessScreen(
     micTestActive: Boolean,
     onCheckUpdates: () -> Unit,
     onInstallUpdate: (AppReleaseInfo) -> Unit,
+    onUpdateAsrModel: (AsrRemoteUpdate) -> Unit,
+    onRetryBlockedAsset: (OfflineAssetSpec) -> Unit,
     onDownloadAll: () -> Unit,
     onDownloadOne: (OfflineAssetSpec) -> Unit,
     onCancelDownload: () -> Unit,
@@ -195,30 +198,41 @@ fun ReadinessScreen(
                     ) {
                         OutlinedButton(
                             onClick = onCheckUpdates,
-                            enabled = !updateState.isChecking && !updateState.isDownloading && !settings.offlineOnlyMode,
+                            enabled = !updateState.isChecking && !assetsState.isCheckingAsrUpdates && !updateState.isDownloading && !settings.offlineOnlyMode,
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text(if (updateState.isChecking) "Проверяю…" else "Проверить обновления")
+                            Text(if (updateState.isChecking || assetsState.isCheckingAsrUpdates) "Проверяю…" else "Проверить обновления")
                         }
                         val avail = updateState.availableRelease
                         if (avail != null && !updateState.isDownloading) {
-                            Button(onClick = { onInstallUpdate(avail) }) {
+                            Button(onClick = { onInstallUpdate(avail) }, enabled = !settings.offlineOnlyMode) {
                                 Text("Обновить v${avail.version}")
                             }
                         }
                     }
 
                     if (updateState.isDownloading) {
-                        LinearProgressIndicator(
-                            progress = { updateState.downloadFraction },
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                        if (updateState.downloadFraction < 0f) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        } else {
+                            LinearProgressIndicator(
+                                progress = { updateState.downloadFraction },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
                     }
                     if (updateState.statusMessage != null) {
                         Text(
                             text = updateState.statusMessage,
                             style = MaterialTheme.typography.labelSmall,
                             color = TravelJadeGreen
+                        )
+                    }
+                    if (assetsState.asrUpdateBanner != null) {
+                        Text(
+                            text = assetsState.asrUpdateBanner,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (assetsState.remoteAsrUpdates.isNotEmpty()) TravelAmber else TravelJadeGreen
                         )
                     }
                     if (updateState.error != null) {
@@ -232,7 +246,40 @@ fun ReadinessScreen(
             }
         }
 
-        if (assetsState.legacyHyMt15Present) {
+        if (assetsState.remoteAsrUpdates.isNotEmpty()) {
+            item(key = "asr_updates", contentType = "banner") {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Доступны обновления моделей речи (ABI v9)", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
+                        for (upd in assetsState.remoteAsrUpdates) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                val mb = upd.sizeBytes / (1024.0 * 1024.0)
+                                Text(
+                                    text = String.format("%s (%.1f МБ)", upd.id, mb),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                FilledTonalButton(
+                                    onClick = { onUpdateAsrModel(upd) },
+                                    enabled = !isDownloading && !settings.offlineOnlyMode
+                                ) {
+                                    Text("Обновить")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (assetsState.legacyModelsPresent) {
             item(key = "legacy_cleanup", contentType = "banner") {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f)),
@@ -311,6 +358,7 @@ fun ReadinessScreen(
                     OfflineModelManager.TTS_RU_SPEC.id -> assetsState.ttsRuReady
                     else -> false
                 }
+                val isBlocked = spec.id in assetsState.blockedNativeKeys
                 val extraStatus = if (spec.id == OfflineModelManager.HY_MT_SPEC.id) {
                     when (translatorState) {
                         is TranslatorState.Ready -> " · В памяти"
@@ -318,14 +366,18 @@ fun ReadinessScreen(
                         is TranslatorState.Error -> " · Ошибка: ${translatorState.message}"
                         else -> " · Выгружена (сон)"
                     }
+                } else if (isBlocked) {
+                    " · Загрузка заблокирована после сбоя"
                 } else ""
 
                 DownloadableModuleCard(
                     spec = spec,
                     installed = installed,
+                    isBlocked = isBlocked,
                     extraStatus = extraStatus,
                     downloadDisabled = isDownloading || settings.offlineOnlyMode,
                     onDownload = { onDownloadOne(spec) },
+                    onRetryBlocked = { onRetryBlockedAsset(spec) },
                     onDelete = { onDeleteAsset(spec) }
                 )
             }
@@ -768,18 +820,20 @@ private fun BuiltInModuleCard(
 private fun DownloadableModuleCard(
     spec: OfflineAssetSpec,
     installed: Boolean,
+    isBlocked: Boolean,
     extraStatus: String,
     downloadDisabled: Boolean,
     onDownload: () -> Unit,
+    onRetryBlocked: () -> Unit,
     onDelete: () -> Unit
 ) {
     Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
-                    imageVector = if (installed) Icons.Rounded.CheckCircle else Icons.Rounded.CloudDownload,
+                    imageVector = if (installed && !isBlocked) Icons.Rounded.CheckCircle else if (isBlocked) Icons.Rounded.ErrorOutline else Icons.Rounded.CloudDownload,
                     contentDescription = null,
-                    tint = if (installed) TravelJadeGreen else MaterialTheme.colorScheme.primary
+                    tint = if (installed && !isBlocked) TravelJadeGreen else if (isBlocked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                 )
                 Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
@@ -787,10 +841,15 @@ private fun DownloadableModuleCard(
                     Text(
                         text = "${spec.humanSize}${if (installed) " · Установлено" else " · Не скачано"}$extraStatus",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (installed) TravelJadeGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (isBlocked) MaterialTheme.colorScheme.error else if (installed) TravelJadeGreen else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
                 if (installed) {
+                    if (isBlocked) {
+                        FilledTonalButton(onClick = onRetryBlocked) {
+                            Text("Повторить")
+                        }
+                    }
                     IconButton(onClick = onDelete) {
                         Icon(Icons.Rounded.DeleteOutline, contentDescription = "Удалить модель")
                     }

@@ -43,10 +43,9 @@ class GovorunTravelApp : Application() {
 
         appScope.launch {
             modelManager.ensureBundledAsrExtracted()
-            appUpdater.checkForUpdates(
-                offlineOnly = settingsRepository.settings.value.offlineOnlyMode,
-                silent = true
-            )
+            val offline = settingsRepository.settings.value.offlineOnlyMode
+            appUpdater.checkForUpdates(offlineOnly = offline, silent = true)
+            modelManager.checkAsrModelUpdates(offlineOnly = offline, silent = true)
             dualAsr.loadBothIfAvailable()
             if (modelManager.resolveHyMtFile() != null) {
                 translator.ensureLoaded()

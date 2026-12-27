@@ -116,13 +116,29 @@ class TravelCoreTest {
         }
         assertTrue(SemverUtils.isNewer("v2.0.1", "2.0.0"))
         assertTrue(SemverUtils.isNewer("2.1.0", "2.0.9"))
+        assertTrue(SemverUtils.isNewer("2.0.1", "2.0.1-debug"))
+        assertFalse(SemverUtils.isNewer("2.0.1-beta.1", "2.0.1"))
+        assertFalse(SemverUtils.isNewer("2.foo.1", "2.0.0"))
         assertFalse(SemverUtils.isNewer("2.0.0", "2.0.0"))
+        assertTrue(ModelSecurity.isValidVersionName("2.0.2"))
+        assertFalse(ModelSecurity.isValidVersionName("../2.0.2"))
+        assertTrue(ModelSecurity.isValidSha1Hex("b3c9fc7d8f0270eaeae847dfb85d43e81450308f"))
+        assertFalse(ModelSecurity.isValidSha1Hex("bad-sha"))
         assertEquals(
             "a".repeat(64),
             SemverUtils.parseExpectedSha256("${"a".repeat(64)}  GovorunTravel-arm64.apk\n", "GovorunTravel-arm64.apk")
         )
         assertFalse(ModelSecurity.isAllowedDownloadUrl("http://huggingface.co/model.gguf"))
         assertFalse(ModelSecurity.isAllowedDownloadUrl("https://evil.example.com/model.gguf"))
+        assertTrue(ModelSecurity.isAllowedDownloadUrl("https://release-assets.githubusercontent.com/test/app.apk"))
+
+        val tmp = File.createTempFile("govorun_sha1_", ".bin")
+        try {
+            tmp.writeBytes("hello\n".toByteArray(Charsets.UTF_8))
+            assertEquals("ce013625030ba8dba906f756967f9e9ca394464a", ModelSecurity.computeGitBlobSha1(tmp))
+        } finally {
+            tmp.delete()
+        }
 
         val base = File("/tmp/govorun_test_dir")
         assertNotNull(ModelSecurity.safeChildFile(base, "voice/model.onnx"))

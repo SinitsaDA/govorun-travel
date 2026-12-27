@@ -47,20 +47,24 @@ class HyMtTranslatorEngine(
     @Volatile
     private var lastUsedElapsedMs: Long = 0L
 
-    suspend fun ensureLoaded(): Boolean = withContext(dispatcher) {
+    suspend fun ensureLoaded(forceReload: Boolean = false): Boolean = withContext(dispatcher) {
         val modelFile = modelManager.resolveHyMtFile()
         if (modelFile == null) {
+            runCatching { HyMtNative.nativeUnload() }
             _state.value = TranslatorState.NotDownloaded
             return@withContext false
         }
         if (HyMtNative.nativeIsLoaded()) {
-            _state.value = TranslatorState.Ready
-            lastUsedElapsedMs = SystemClock.elapsedRealtime()
-            return@withContext true
+            if (!forceReload) {
+                _state.value = TranslatorState.Ready
+                lastUsedElapsedMs = SystemClock.elapsedRealtime()
+                return@withContext true
+            }
+            runCatching { HyMtNative.nativeUnload() }
         }
         if (modelManager.isNativeLoadBlockedByCrash("hymt")) {
             _state.value = TranslatorState.Error(
-                "Предыдущий запуск Hy-MT3 аварийно завершился. Перекачайте модель на вкладке «Модели»."
+                "Загрузка Hy-MT3 дважды аварийно прервалась. Нажмите «Повторить» или перекачайте модель."
             )
             return@withContext false
         }
@@ -169,7 +173,20 @@ class HyMtTranslatorEngine(
     }
 
     fun unload() {
+        cancelCurrent()
         executor.execute {
+            runCatching { HyMtNative.nativeUnload() }
+            _state.value = if (modelManager.resolveHyMtFile() != null) {
+                TranslatorState.Idle
+            } else {
+                TranslatorState.NotDownloaded
+            }
+        }
+    }
+
+    suspend fun unloadAndAwait() {
+        cancelCurrent()
+        withContext(dispatcher) {
             runCatching { HyMtNative.nativeUnload() }
             _state.value = if (modelManager.resolveHyMtFile() != null) {
                 TranslatorState.Idle

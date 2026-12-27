@@ -183,14 +183,25 @@ class TinyAsrEngine(name: String) {
         }
     }
 
+    suspend fun validatePair(asrFile: File, vadFile: File) {
+        withContext(dispatcher) {
+            val error = TinyAsrNative.nativeValidatePair(asrFile.absolutePath, vadFile.absolutePath)
+            if (error != null) {
+                throw IllegalStateException(error)
+            }
+        }
+    }
+
     fun release() {
-        val s = activeSessionHandle
-        activeSessionHandle = 0L
-        if (s != 0L) TinyAsrNative.nativeSessionCancel(s)
-        val h = handle
-        handle = 0L
-        if (h != 0L) TinyAsrNative.nativeFree(h)
-        _isReady.value = false
+        executor.execute {
+            val s = activeSessionHandle
+            activeSessionHandle = 0L
+            if (s != 0L) TinyAsrNative.nativeSessionCancel(s)
+            val h = handle
+            handle = 0L
+            if (h != 0L) TinyAsrNative.nativeFree(h)
+            _isReady.value = false
+        }
         executor.shutdown()
     }
 }
