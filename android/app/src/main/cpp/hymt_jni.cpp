@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -26,7 +27,12 @@ constexpr int OVERFLOW_HEADROOM = 8;
 
 std::mutex g_mutex;
 std::atomic<bool> g_cancel{false};
+std::atomic<uint64_t> g_cancel_gen{0};
 bool g_backend_initialized = false;
+
+bool hymt_abort_cb(void * /*user_data*/) {
+    return g_cancel.load(std::memory_order_relaxed);
+}
 
 llama_model *g_model = nullptr;
 llama_context *g_context = nullptr;
@@ -161,6 +167,7 @@ Java_ru_sinitsada_govorun_travel_translate_HyMtNative_nativeLoadModel(
         return 3;
     }
 
+    llama_set_abort_callback(g_context, hymt_abort_cb, nullptr);
     g_batch = common_batch(g_context);
 
     // Low-variance sampling tailored for Hy-MT3-1.8B faithful travel translations
@@ -188,8 +195,13 @@ Java_ru_sinitsada_govorun_travel_translate_HyMtNative_nativeTranslateUtf8(
     jbyteArray jprompt_utf8,
     jint max_tokens
 ) {
+    // Capture cancel generation BEFORE acquiring g_mutex so a cancel fired while queued is never lost
+    const uint64_t entry_cancel_gen = g_cancel_gen.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lock(g_mutex);
-    g_cancel.store(false, std::memory_order_relaxed);
+    if (g_cancel_gen.load(std::memory_order_acquire) != entry_cancel_gen) {
+        return to_utf8_bytes(env, "");
+    }
+    g_cancel.store(false, std::memory_order_release);
 
     if (!g_model || !g_context || !g_sampler) {
         return to_utf8_bytes(env, "");
@@ -282,7 +294,8 @@ Java_ru_sinitsada_govorun_travel_translate_HyMtNative_nativeCancel(
     JNIEnv * /*env*/,
     jclass /*clazz*/
 ) {
-    g_cancel.store(true, std::memory_order_relaxed);
+    g_cancel_gen.fetch_add(1, std::memory_order_acq_rel);
+    g_cancel.store(true, std::memory_order_release);
 }
 
 extern "C"

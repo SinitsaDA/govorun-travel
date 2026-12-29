@@ -12,9 +12,9 @@ on:
         type: boolean
         default: false
       release_tag:
-        description: 'Тег релиза (например v2.0.0)'
+        description: 'Тег релиза (например v2.1.0)'
         type: string
-        default: 'v2.0.2'
+        default: 'v2.1.0'
 
 permissions:
   contents: write

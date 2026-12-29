@@ -2,10 +2,14 @@ package ru.sinitsada.govorun.travel.translate
 
 import android.content.Context
 import android.os.SystemClock
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import ru.sinitsada.govorun.travel.data.OfflineModelManager
 import ru.sinitsada.govorun.travel.data.SanyaPhrasebook
@@ -16,7 +20,7 @@ import java.util.concurrent.Executors
 sealed class TranslatorState {
     data object NotDownloaded : TranslatorState()
     data object Idle : TranslatorState()
-    data class Loading(val message: String = "Загружаю переводчик Hy-MT3…") : TranslatorState()
+    data class Loading(val message: String = "Loading Hy-MT3…") : TranslatorState()
     data object Ready : TranslatorState()
     data class Error(val message: String) : TranslatorState()
 }
@@ -31,6 +35,10 @@ class HyMtTranslatorEngine(
     private val context: Context,
     private val modelManager: OfflineModelManager
 ) {
+    companion object {
+        private const val TRANSLATE_TIMEOUT_MS = 35_000L
+    }
+
     private val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "govorun-hymt").apply {
             priority = Thread.NORM_PRIORITY + 1
@@ -63,12 +71,10 @@ class HyMtTranslatorEngine(
             runCatching { HyMtNative.nativeUnload() }
         }
         if (modelManager.isNativeLoadBlockedByCrash("hymt")) {
-            _state.value = TranslatorState.Error(
-                "Загрузка Hy-MT3 дважды аварийно прервалась. Нажмите «Повторить» или перекачайте модель."
-            )
+            _state.value = TranslatorState.Error("Hy-MT3 load failed twice")
             return@withContext false
         }
-        _state.value = TranslatorState.Loading("Загружаю Hy-MT3-1.8B в память…")
+        _state.value = TranslatorState.Loading("Loading Hy-MT3-1.8B…")
         try {
             modelManager.markNativeLoadStarted("hymt")
             if (!backendInited) {
@@ -82,16 +88,19 @@ class HyMtTranslatorEngine(
             )
             if (rc != 0) {
                 modelManager.clearNativeLoadGuard("hymt")
-                _state.value = TranslatorState.Error("Не удалось загрузить Hy-MT3 (код $rc)")
+                _state.value = TranslatorState.Error("Hy-MT3 load error ($rc)")
                 return@withContext false
             }
             modelManager.markNativeLoadSucceeded("hymt")
             lastUsedElapsedMs = SystemClock.elapsedRealtime()
             _state.value = TranslatorState.Ready
             true
+        } catch (ce: CancellationException) {
+            modelManager.clearNativeLoadGuard("hymt")
+            throw ce
         } catch (t: Throwable) {
             modelManager.clearNativeLoadGuard("hymt")
-            _state.value = TranslatorState.Error(t.message ?: "Ошибка запуска переводчика")
+            _state.value = TranslatorState.Error(t.message ?: "Translator init error")
             false
         }
     }
@@ -121,40 +130,58 @@ class HyMtTranslatorEngine(
 
         val loaded = ensureLoaded()
         if (!loaded) {
-            throw IllegalStateException("Сначала скачайте модель переводчика Hy-MT3 на вкладке «Модели».")
+            throw IllegalStateException("Hy-MT3 model is not downloaded yet")
         }
 
-        return withContext(dispatcher) {
-            val startMs = SystemClock.elapsedRealtime()
-            val relevantGlossary = if (glossary.isEmpty()) {
-                emptyList()
-            } else {
-                val lower = clean.lowercase()
-                glossary.filter { (src, _) ->
-                    src.length >= 2 && lower.contains(src.lowercase())
+        return coroutineScope {
+            var timedOut = false
+            val watchdog = launch {
+                delay(TRANSLATE_TIMEOUT_MS)
+                timedOut = true
+                cancelCurrent()
+            }
+            try {
+                withContext(dispatcher) {
+                    val startMs = SystemClock.elapsedRealtime()
+                    val relevantGlossary = if (glossary.isEmpty()) {
+                        emptyList()
+                    } else {
+                        val lower = clean.lowercase()
+                        glossary.filter { (src, _) ->
+                            src.length >= 2 && lower.contains(src.lowercase())
+                        }
+                    }
+                    val prompt = if (isMenuOcr && targetLang == TravelLanguage.RU) {
+                        HyMtPromptBuilder.buildMenuOcrPrompt(clean)
+                    } else {
+                        HyMtPromptBuilder.buildTranslationPrompt(
+                            text = clean,
+                            sourceLang = sourceLang,
+                            targetLang = targetLang,
+                            style = style,
+                            glossary = relevantGlossary
+                        )
+                    }
+                    val maxTokens = (clean.length * 3).coerceIn(64, 384)
+                    val rawBytes = HyMtNative.nativeTranslateUtf8(prompt.toByteArray(Charsets.UTF_8), maxTokens)
+                    if (timedOut) {
+                        throw IllegalStateException("Hy-MT3 translation timed out")
+                    }
+                    val cleaned = HyMtPromptBuilder.cleanOutput(String(rawBytes, Charsets.UTF_8))
+                    val elapsed = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
+                    lastUsedElapsedMs = SystemClock.elapsedRealtime()
+                    TranslationResult(
+                        translatedText = cleaned,
+                        elapsedMs = elapsed,
+                        usedPhrasebookCache = false
+                    )
                 }
+            } catch (ce: CancellationException) {
+                cancelCurrent()
+                throw ce
+            } finally {
+                watchdog.cancel()
             }
-            val prompt = if (isMenuOcr && targetLang == TravelLanguage.RU) {
-                HyMtPromptBuilder.buildMenuOcrPrompt(clean)
-            } else {
-                HyMtPromptBuilder.buildTranslationPrompt(
-                    text = clean,
-                    sourceLang = sourceLang,
-                    targetLang = targetLang,
-                    style = style,
-                    glossary = relevantGlossary
-                )
-            }
-            val maxTokens = (clean.length * 3).coerceIn(64, 384)
-            val rawBytes = HyMtNative.nativeTranslateUtf8(prompt.toByteArray(Charsets.UTF_8), maxTokens)
-            val cleaned = HyMtPromptBuilder.cleanOutput(String(rawBytes, Charsets.UTF_8))
-            val elapsed = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
-            lastUsedElapsedMs = SystemClock.elapsedRealtime()
-            TranslationResult(
-                translatedText = cleaned,
-                elapsedMs = elapsed,
-                usedPhrasebookCache = false
-            )
         }
     }
 
@@ -197,6 +224,7 @@ class HyMtTranslatorEngine(
     }
 
     fun shutdown() {
+        cancelCurrent()
         executor.execute {
             runCatching { HyMtNative.nativeShutdown() }
         }

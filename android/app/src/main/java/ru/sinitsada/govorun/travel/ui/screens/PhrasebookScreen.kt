@@ -51,6 +51,8 @@ import ru.sinitsada.govorun.travel.model.FoodPreference
 import ru.sinitsada.govorun.travel.model.PhraseCard
 import ru.sinitsada.govorun.travel.model.PhraseCategory
 import ru.sinitsada.govorun.travel.model.TravelSettings
+import ru.sinitsada.govorun.travel.model.UiLanguage
+import ru.sinitsada.govorun.travel.ui.i18n.LocalAppStrings
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -63,6 +65,7 @@ fun PhrasebookScreen(
     onToggleFoodPref: (String) -> Unit,
     onOpenCalculator: () -> Unit
 ) {
+    val s = LocalAppStrings.current
     var selectedCategory by remember { mutableStateOf(PhraseCategory.FOOD_MENU) }
     var searchQuery by remember { mutableStateOf("") }
     var showAddPlaceDialog by remember { mutableStateOf(false) }
@@ -96,7 +99,7 @@ fun PhrasebookScreen(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = "Карточки для Саньи",
+                text = s.phrasebookTitle,
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold
             )
@@ -115,7 +118,7 @@ fun PhrasebookScreen(
                 ) {
                     Icon(Icons.Rounded.AddLocationAlt, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Отель")
+                    Text(s.hotelButton)
                 }
             }
         }
@@ -125,7 +128,7 @@ fun PhrasebookScreen(
         OutlinedTextField(
             value = searchQuery,
             onValueChange = { searchQuery = it },
-            placeholder = { Text("Поиск: острое, такси, счёт, аптека…") },
+            placeholder = { Text(s.searchPlaceholder) },
             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
             singleLine = true,
             shape = RoundedCornerShape(14.dp),
@@ -149,7 +152,7 @@ fun PhrasebookScreen(
                         searchQuery = ""
                         selectedCategory = cat
                     },
-                    label = { Text(cat.shortTitle) }
+                    label = { Text(s.phraseCategoryShort(cat)) }
                 )
             }
         }
@@ -185,13 +188,13 @@ fun PhrasebookScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Text(
-                                    text = "Мои предпочтения и аллергии",
+                                    text = s.foodPrefsTitle,
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold
                                 )
                             }
                             Text(
-                                text = "Отметьте — автоматически добавятся красной строкой на крупную карточку официанту.",
+                                text = s.foodPrefsSubtitle,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -203,7 +206,7 @@ fun PhrasebookScreen(
                                     FilterChip(
                                         selected = pref.id in settings.activeFoodPrefIds,
                                         onClick = { onToggleFoodPref(pref.id) },
-                                        label = { Text(pref.ruLabel) }
+                                        label = { Text(s.foodPrefLabel(pref)) }
                                     )
                                 }
                             }
@@ -250,6 +253,8 @@ private fun PhraseItemCard(
     onFullscreen: () -> Unit,
     onDelete: (() -> Unit)?
 ) {
+    val s = LocalAppStrings.current
+    val zhPrimary = s.uiLanguage == UiLanguage.ZH
     Card(
         onClick = onFullscreen,
         shape = RoundedCornerShape(16.dp),
@@ -264,24 +269,46 @@ private fun PhraseItemCard(
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
-            Text(
-                text = card.ru,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = card.zh,
-                fontSize = 21.sp,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.secondary
-            )
-            if (showPinyin && card.pinyin.isNotBlank()) {
+            if (zhPrimary) {
                 Text(
-                    text = card.pinyin,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    text = card.zh,
+                    fontSize = 21.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.secondary
                 )
+                if (showPinyin && card.pinyin.isNotBlank()) {
+                    Text(
+                        text = card.pinyin,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = card.ru,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Medium
+                )
+            } else {
+                Text(
+                    text = card.ru,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = card.zh,
+                    fontSize = 21.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+                if (showPinyin && card.pinyin.isNotBlank()) {
+                    Text(
+                        text = card.pinyin,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
             if (card.note.isNotBlank()) {
                 Spacer(Modifier.height(4.dp))
@@ -298,18 +325,18 @@ private fun PhraseItemCard(
             ) {
                 if (onDelete != null) {
                     IconButton(onClick = onDelete) {
-                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Удалить")
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = s.delete)
                     }
                 }
                 TextButton(onClick = onSpeak) {
                     Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Озвучить")
+                    Text(s.speak)
                 }
                 TextButton(onClick = onFullscreen) {
                     Icon(Icons.Rounded.Fullscreen, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Показать крупно")
+                    Text(s.showLarge)
                 }
             }
         }
@@ -321,38 +348,39 @@ private fun AddCustomPlaceDialog(
     onConfirm: (ruTitle: String, zhAddress: String, note: String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var ruTitle by remember { mutableStateOf("Наш отель в Санье") }
+    val s = LocalAppStrings.current
+    var ruTitle by remember { mutableStateOf(s.addPlaceDefaultRu) }
     var zhAddress by remember { mutableStateOf("") }
     var note by remember { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Добавить свой отель / адрес") },
+        title = { Text(s.addPlaceTitle) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Скопируйте название и адрес отеля иероглифами из брони до вылета — карточка всегда будет под рукой для таксиста и подсказывается движку речи.",
+                    text = s.addPlaceHint,
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedTextField(
                     value = ruTitle,
                     onValueChange = { ruTitle = it },
-                    label = { Text("Название (по-русски)") },
+                    label = { Text(s.addPlaceLabelRu) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = zhAddress,
                     onValueChange = { zhAddress = it },
-                    label = { Text("Адрес иероглифами (中文)") },
-                    placeholder = { Text("例如：请带我去三亚亚龙湾...") },
+                    label = { Text(s.addPlaceLabelZh) },
+                    placeholder = { Text(s.addPlacePlaceholderZh) },
                     minLines = 2,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = note,
                     onValueChange = { note = it },
-                    label = { Text("Заметка (телефон отеля, корпус)") },
+                    label = { Text(s.addPlaceLabelNote) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -363,12 +391,12 @@ private fun AddCustomPlaceDialog(
                 onClick = { onConfirm(ruTitle, zhAddress, note) },
                 enabled = ruTitle.isNotBlank() && zhAddress.isNotBlank()
             ) {
-                Text("Сохранить")
+                Text(s.save)
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("Отмена")
+                Text(s.cancel)
             }
         }
     )

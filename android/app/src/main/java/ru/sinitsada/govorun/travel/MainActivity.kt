@@ -33,6 +33,7 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -44,8 +45,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,13 +64,15 @@ import ru.sinitsada.govorun.travel.model.DialogueMessage
 import ru.sinitsada.govorun.travel.model.FoodPreference
 import ru.sinitsada.govorun.travel.model.HandsFreePhase
 import ru.sinitsada.govorun.travel.model.OcrBlockResult
-import ru.sinitsada.govorun.travel.model.PhraseCard
 import ru.sinitsada.govorun.travel.model.PhraseCategory
 import ru.sinitsada.govorun.travel.model.TranslationStyle
 import ru.sinitsada.govorun.travel.model.TravelLanguage
 import ru.sinitsada.govorun.travel.ocr.RecognizedPhotoText
 import ru.sinitsada.govorun.travel.ui.components.FullscreenSignboardDialog
+import ru.sinitsada.govorun.travel.ui.components.LanguagePickerDialog
 import ru.sinitsada.govorun.travel.ui.components.PriceCalculatorSheet
+import ru.sinitsada.govorun.travel.ui.i18n.AppStrings
+import ru.sinitsada.govorun.travel.ui.i18n.LocalAppStrings
 import ru.sinitsada.govorun.travel.ui.screens.DialogueScreen
 import ru.sinitsada.govorun.travel.ui.screens.PhotoTranslateScreen
 import ru.sinitsada.govorun.travel.ui.screens.PhrasebookScreen
@@ -85,23 +92,37 @@ private data class SignboardPayload(
 )
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        private const val MAX_EARLY_LID_SAMPLES = 16_000 * 3 + 3_200 // retry early LID up to ~3.2 s
+        private const val EARLY_LID_RETRY_STEP = 12_800            // every ~0.8 s
+        private const val HANDS_FREE_CHANNEL_CAPACITY = 48         // bounded (~6 s of audio frames)
+    }
+
     private val app: GovorunTravelApp
         get() = application as GovorunTravelApp
+
+    private val currentStrings: AppStrings
+        get() = AppStrings.forLanguage(app.settingsRepository.settings.value.uiLanguage)
 
     private val recorder = AudioRecorder()
     private val hasMicPerm = MutableStateFlow(false)
     private val hasCamPerm = MutableStateFlow(false)
 
-    // Manual recording state (with token to prevent fast press/release races)
+    // Unified generation token + tracked async cleanup prevents ALL fast-toggle / manual↔auto races
+    private val voiceSessionGen = AtomicLong(0L)
+    private var voiceCleanupJob: Job? = null
+
+    // Manual recording state
     private val recordingLang = MutableStateFlow<TravelLanguage?>(null)
-    private val manualSessionToken = AtomicLong(0L)
     private var manualStartJob: Job? = null
+    private var manualFinishJob: Job? = null
 
     // Hands-free real-time auto RU <-> ZH state
     private val handsFreeActive = MutableStateFlow(false)
     private val handsFreePhase = MutableStateFlow(HandsFreePhase.IDLE)
     private val handsFreeLiveLang = MutableStateFlow<TravelLanguage?>(null)
     private var handsFreeJob: Job? = null
+    @Volatile
     private var handsFreeChunkChannel: Channel<FloatArray>? = null
     @Volatile
     private var lastSpeakerLang: TravelLanguage? = null
@@ -127,7 +148,7 @@ class MainActivity : ComponentActivity() {
     ) { granted ->
         hasMicPerm.value = granted
         if (!granted) {
-            Toast.makeText(this, "Разрешите микрофон для голосового перевода", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, currentStrings.micPermissionDenied, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -177,6 +198,8 @@ class MainActivity : ComponentActivity() {
             val mTestActive by micTestActive.collectAsState()
             val pendingTab by requestedTab.collectAsState()
 
+            val strings = remember(settings.uiLanguage) { AppStrings.forLanguage(settings.uiLanguage) }
+
             // Battery saver: unload Hy-MT3 if idle beyond configured timeout
             LaunchedEffect(settings.autoUnloadMinutes) {
                 while (true) {
@@ -188,345 +211,366 @@ class MainActivity : ComponentActivity() {
             }
 
             GovorunTravelTheme(themeMode = settings.themeMode) {
-                var selectedTab by rememberSaveable { mutableIntStateOf(0) }
-                var signboard by remember { mutableStateOf<SignboardPayload?>(null) }
-                var showCalculator by remember { mutableStateOf(false) }
+                CompositionLocalProvider(LocalAppStrings provides strings) {
+                    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+                    var signboard by remember { mutableStateOf<SignboardPayload?>(null) }
+                    var showCalculator by remember { mutableStateOf(false) }
 
-                if (pendingTab != null) {
-                    selectedTab = pendingTab!!
-                    requestedTab.value = null
-                }
-
-                // Pause hands-free cleanly if user switches away from Dialogue tab
-                LaunchedEffect(selectedTab) {
-                    if (selectedTab != 0 && handsFreeActive.value) {
-                        stopHandsFree()
+                    if (pendingTab != null) {
+                        selectedTab = pendingTab!!
+                        requestedTab.value = null
                     }
-                }
 
-                val liveText = when (recLang ?: hfLang) {
-                    TravelLanguage.RU -> ruLive.fullText
-                    TravelLanguage.ZH -> zhLive.fullText
-                    null -> ""
-                }
-
-                Scaffold(
-                    bottomBar = {
-                        NavigationBar {
-                            NavigationBarItem(
-                                selected = selectedTab == 0,
-                                onClick = { selectedTab = 0 },
-                                icon = { Icon(Icons.Rounded.Translate, contentDescription = null) },
-                                label = { Text("Диалог") }
-                            )
-                            NavigationBarItem(
-                                selected = selectedTab == 1,
-                                onClick = { selectedTab = 1 },
-                                icon = { Icon(Icons.Rounded.Book, contentDescription = null) },
-                                label = { Text("Карточки") }
-                            )
-                            NavigationBarItem(
-                                selected = selectedTab == 2,
-                                onClick = { selectedTab = 2 },
-                                icon = { Icon(Icons.Rounded.CameraAlt, contentDescription = null) },
-                                label = { Text("Фото") }
-                            )
-                            NavigationBarItem(
-                                selected = selectedTab == 3,
-                                onClick = { selectedTab = 3 },
-                                icon = {
-                                    BadgedBox(
-                                        badge = {
-                                            if (updateState.availableRelease != null || assetsState.remoteAsrUpdates.isNotEmpty()) {
-                                                Badge()
-                                            }
-                                        }
-                                    ) {
-                                        Icon(Icons.Rounded.AirplanemodeActive, contentDescription = null)
-                                    }
-                                },
-                                label = {
-                                    Text(if (assetsState.isFullyReadyForChina) "Готово" else "Модели")
-                                }
-                            )
+                    // Pause hands-free cleanly if user switches away from Dialogue tab
+                    LaunchedEffect(selectedTab) {
+                        if (selectedTab != 0 && handsFreeActive.value) {
+                            stopHandsFree()
                         }
                     }
-                ) { innerPadding ->
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(innerPadding)
-                    ) {
-                        when (selectedTab) {
-                            0 -> DialogueScreen(
-                                settings = settings,
-                                messages = messages,
-                                recordingLang = recLang,
-                                handsFreePhase = hfPhase,
-                                handsFreeActive = hfActive,
-                                handsFreeReady = asrState.handsFreeReady,
-                                levelProvider = { recLevel },
-                                liveTranscriptText = liveText,
-                                isTranslating = translating,
-                                statusBanner = dStatus,
-                                hyMtReady = assetsState.hyMtReady,
-                                translatorState = translatorState,
-                                onStartRecording = { lang -> startManualVoice(lang) },
-                                onStopRecording = { finishManualVoice() },
-                                onCancelRecording = { cancelManualVoice() },
-                                onToggleHandsFree = {
-                                    if (handsFreeActive.value) stopHandsFree() else startHandsFree()
-                                },
-                                onTranslateTypedText = { text, lang -> translateAndAppend(text, lang) },
-                                onRetranslateEditedMessage = { msg, edited -> retranslateMessage(msg, edited) },
-                                onSpeak = { text, lang -> speakText(text, lang) },
-                                onShowFullscreen = { msg ->
-                                    signboard = SignboardPayload(
-                                        zh = msg.chineseText,
-                                        pinyin = msg.chinesePinyin,
-                                        ru = msg.russianText
-                                    )
-                                },
-                                onShowQuickCard = { card ->
-                                    signboard = SignboardPayload(
-                                        zh = card.zh,
-                                        pinyin = card.pinyin.ifBlank { PinyinHelper.toPinyin(card.zh) },
-                                        ru = card.ru,
-                                        note = card.note,
-                                        attachFoodPrefs = card.category == PhraseCategory.FOOD_MENU
-                                    )
-                                },
-                                onToggleFlipTop = {
-                                    app.settingsRepository.updateSettings { it.copy(flipTopHalf = !it.flipTopHalf) }
-                                },
-                                onToggleStyle = {
-                                    app.settingsRepository.updateSettings {
-                                        val next = if (it.translationStyle == TranslationStyle.CONCISE) {
-                                            TranslationStyle.POLITE
-                                        } else {
-                                            TranslationStyle.CONCISE
+
+                    val liveText = when (recLang ?: hfLang) {
+                        TravelLanguage.RU -> ruLive.fullText
+                        TravelLanguage.ZH -> zhLive.fullText
+                        null -> ""
+                    }
+
+                    Scaffold(
+                        bottomBar = {
+                            NavigationBar {
+                                NavigationBarItem(
+                                    selected = selectedTab == 0,
+                                    onClick = { selectedTab = 0 },
+                                    icon = { Icon(Icons.Rounded.Translate, contentDescription = null) },
+                                    label = { Text(strings.tabDialogue) }
+                                )
+                                NavigationBarItem(
+                                    selected = selectedTab == 1,
+                                    onClick = { selectedTab = 1 },
+                                    icon = { Icon(Icons.Rounded.Book, contentDescription = null) },
+                                    label = { Text(strings.tabCards) }
+                                )
+                                NavigationBarItem(
+                                    selected = selectedTab == 2,
+                                    onClick = { selectedTab = 2 },
+                                    icon = { Icon(Icons.Rounded.CameraAlt, contentDescription = null) },
+                                    label = { Text(strings.tabPhoto) }
+                                )
+                                NavigationBarItem(
+                                    selected = selectedTab == 3,
+                                    onClick = { selectedTab = 3 },
+                                    icon = {
+                                        BadgedBox(
+                                            badge = {
+                                                if (updateState.availableRelease != null || assetsState.remoteAsrUpdates.isNotEmpty()) {
+                                                    Badge()
+                                                }
+                                            }
+                                        ) {
+                                            Icon(Icons.Rounded.AirplanemodeActive, contentDescription = null)
                                         }
-                                        it.copy(translationStyle = next)
+                                    },
+                                    label = {
+                                        Text(if (assetsState.isFullyReadyForChina) strings.tabReady else strings.tabModels)
                                     }
-                                },
-                                onClearDialogue = { app.settingsRepository.clearDialogue() },
-                                onOpenReadiness = { selectedTab = 3 },
-                                onOpenPhrasebook = { selectedTab = 1 }
-                            )
-
-                            1 -> PhrasebookScreen(
-                                settings = settings,
-                                onSpeakChinese = { zh -> speakText(zh, TravelLanguage.ZH) },
-                                onShowFullscreen = { card ->
-                                    signboard = SignboardPayload(
-                                        zh = card.zh,
-                                        pinyin = card.pinyin.ifBlank { PinyinHelper.toPinyin(card.zh) },
-                                        ru = card.ru,
-                                        note = card.note,
-                                        attachFoodPrefs = card.category == PhraseCategory.FOOD_MENU
-                                    )
-                                },
-                                onAddCustomPlace = { ru, zh, note ->
-                                    app.settingsRepository.addCustomPlace(ru, zh, note)
-                                },
-                                onDeleteCustomPlace = { id ->
-                                    app.settingsRepository.deleteCustomPlace(id)
-                                },
-                                onToggleFoodPref = { prefId ->
-                                    app.settingsRepository.toggleFoodPreference(prefId)
-                                },
-                                onOpenCalculator = { showCalculator = true }
-                            )
-
-                            2 -> PhotoTranslateScreen(
-                                hasCameraPermission = camOk,
-                                hyMtReady = assetsState.hyMtReady,
-                                previewBitmap = pBitmap,
-                                ocrResults = pBlocks,
-                                isBusy = pBusy,
-                                statusMessage = pStatus,
-                                errorMessage = pErr,
-                                showPinyin = settings.showPinyin,
-                                enableInteractiveOverlay = settings.enableInteractiveMenuOverlay,
-                                enableAutoPriceConversion = settings.enableAutoPriceConversion,
-                                yuanToRubleRate = settings.yuanToRubleRate,
-                                onRequestCameraPermission = {
-                                    camPermLauncher.launch(Manifest.permission.CAMERA)
-                                },
-                                onCapturedFile = { file -> processPhotoFile(file) },
-                                onPickFromGallery = {
-                                    galleryPicker.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                    )
-                                },
-                                onClearPhoto = { clearPhotoState() },
-                                onSpeakWantThisDish = { block ->
-                                    val prefsSuffix = if (settings.attachFoodPrefsToSignboard && settings.activeFoodPrefIds.isNotEmpty()) {
-                                        val prefZh = settings.activeFoodPrefIds
-                                            .mapNotNull { FoodPreference.fromId(it)?.zhLabel }
-                                            .joinToString("，")
-                                        if (prefZh.isNotEmpty()) "，$prefZh" else ""
-                                    } else ""
-                                    speakText("我们要这个：${block.originalZh}$prefsSuffix", TravelLanguage.ZH)
-                                },
-                                onShowDishFullscreen = { block ->
-                                    signboard = SignboardPayload(
-                                        zh = block.originalZh,
-                                        pinyin = block.pinyin,
-                                        ru = block.translatedRu.ifBlank { "Блюдо с меню" },
-                                        note = "Покажите эту карточку официанту",
-                                        attachFoodPrefs = true
-                                    )
-                                },
-                                onOpenReadiness = { selectedTab = 3 }
-                            )
-
-                            3 -> ReadinessScreen(
-                                assetsState = assetsState,
-                                updateState = updateState,
-                                asrState = asrState,
-                                translatorState = translatorState,
-                                settings = settings,
-                                selfTestLog = testLog,
-                                micTestActive = mTestActive,
-                                onCheckUpdates = {
-                                    app.appScope.launch {
-                                        app.appUpdater.checkForUpdates(
-                                            offlineOnly = settings.offlineOnlyMode,
-                                            silent = false
+                                )
+                            }
+                        }
+                    ) { innerPadding ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding)
+                        ) {
+                            when (selectedTab) {
+                                0 -> DialogueScreen(
+                                    settings = settings,
+                                    messages = messages,
+                                    recordingLang = recLang,
+                                    handsFreePhase = hfPhase,
+                                    handsFreeActive = hfActive,
+                                    handsFreeReady = asrState.handsFreeReady,
+                                    asrError = asrState.error,
+                                    levelProvider = { recLevel },
+                                    liveTranscriptText = liveText,
+                                    isTranslating = translating,
+                                    statusBanner = dStatus,
+                                    hyMtReady = assetsState.hyMtReady,
+                                    translatorState = translatorState,
+                                    onStartRecording = { lang -> startManualVoice(lang) },
+                                    onStopRecording = { finishManualVoice() },
+                                    onCancelRecording = { cancelManualVoice() },
+                                    onToggleHandsFree = {
+                                        if (handsFreeActive.value) stopHandsFree() else startHandsFree()
+                                    },
+                                    onTranslateTypedText = { text, lang -> translateAndAppend(text, lang) },
+                                    onRetranslateEditedMessage = { msg, edited -> retranslateMessage(msg, edited) },
+                                    onSpeak = { text, lang -> speakText(text, lang) },
+                                    onShowFullscreen = { msg ->
+                                        signboard = SignboardPayload(
+                                            zh = msg.chineseText,
+                                            pinyin = msg.chinesePinyin,
+                                            ru = msg.russianText
                                         )
-                                        app.modelManager.checkAsrModelUpdates(
-                                            offlineOnly = settings.offlineOnlyMode,
-                                            silent = false
+                                    },
+                                    onShowQuickCard = { card ->
+                                        signboard = SignboardPayload(
+                                            zh = card.zh,
+                                            pinyin = card.pinyin.ifBlank { PinyinHelper.toPinyin(card.zh) },
+                                            ru = card.ru,
+                                            note = card.note,
+                                            attachFoodPrefs = card.category == PhraseCategory.FOOD_MENU
                                         )
-                                    }
-                                },
-                                onInstallUpdate = { rel ->
-                                    app.appScope.launch {
-                                        app.appUpdater.downloadAndInstall(rel, settings.offlineOnlyMode)
-                                    }
-                                },
-                                onUpdateAsrModel = { update ->
-                                    app.appScope.launch {
-                                        val ok = app.modelManager.downloadAndInstallAsrUpdate(
-                                            update = update,
-                                            offlineOnly = settings.offlineOnlyMode,
-                                            validatePair = { asr, vad -> app.dualAsr.validatePair(asr, vad) }
-                                        )
-                                        if (ok) {
-                                            app.dualAsr.loadBothIfAvailable(forceReload = true)
+                                    },
+                                    onToggleFlipTop = {
+                                        app.settingsRepository.updateSettings { it.copy(flipTopHalf = !it.flipTopHalf) }
+                                    },
+                                    onToggleStyle = {
+                                        app.settingsRepository.updateSettings {
+                                            val next = if (it.translationStyle == TranslationStyle.CONCISE) {
+                                                TranslationStyle.POLITE
+                                            } else {
+                                                TranslationStyle.CONCISE
+                                            }
+                                            it.copy(translationStyle = next)
                                         }
-                                    }
-                                },
-                                onRetryBlockedAsset = { spec ->
-                                    app.appScope.launch {
-                                        when (spec.id) {
-                                            OfflineModelManager.HY_MT_SPEC.id -> {
-                                                app.modelManager.clearNativeLoadGuard("hymt")
+                                    },
+                                    onClearDialogue = { app.settingsRepository.clearDialogue() },
+                                    onOpenReadiness = { selectedTab = 3 },
+                                    onOpenPhrasebook = { selectedTab = 1 }
+                                )
+
+                                1 -> PhrasebookScreen(
+                                    settings = settings,
+                                    onSpeakChinese = { zh -> speakText(zh, TravelLanguage.ZH) },
+                                    onShowFullscreen = { card ->
+                                        signboard = SignboardPayload(
+                                            zh = card.zh,
+                                            pinyin = card.pinyin.ifBlank { PinyinHelper.toPinyin(card.zh) },
+                                            ru = card.ru,
+                                            note = card.note,
+                                            attachFoodPrefs = card.category == PhraseCategory.FOOD_MENU
+                                        )
+                                    },
+                                    onAddCustomPlace = { ru, zh, note ->
+                                        app.settingsRepository.addCustomPlace(ru, zh, note)
+                                    },
+                                    onDeleteCustomPlace = { id ->
+                                        app.settingsRepository.deleteCustomPlace(id)
+                                    },
+                                    onToggleFoodPref = { prefId ->
+                                        app.settingsRepository.toggleFoodPreference(prefId)
+                                    },
+                                    onOpenCalculator = { showCalculator = true }
+                                )
+
+                                2 -> PhotoTranslateScreen(
+                                    hasCameraPermission = camOk,
+                                    hyMtReady = assetsState.hyMtReady,
+                                    previewBitmap = pBitmap,
+                                    ocrResults = pBlocks,
+                                    isBusy = pBusy,
+                                    statusMessage = pStatus,
+                                    errorMessage = pErr,
+                                    showPinyin = settings.showPinyin,
+                                    enableInteractiveOverlay = settings.enableInteractiveMenuOverlay,
+                                    enableAutoPriceConversion = settings.enableAutoPriceConversion,
+                                    yuanToRubleRate = settings.yuanToRubleRate,
+                                    onRequestCameraPermission = {
+                                        camPermLauncher.launch(Manifest.permission.CAMERA)
+                                    },
+                                    onCapturedFile = { file -> processPhotoFile(file) },
+                                    onPickFromGallery = {
+                                        galleryPicker.launch(
+                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                        )
+                                    },
+                                    onClearPhoto = { clearPhotoState() },
+                                    onSpeakWantThisDish = { block ->
+                                        val prefsSuffix = if (settings.attachFoodPrefsToSignboard && settings.activeFoodPrefIds.isNotEmpty()) {
+                                            val prefZh = settings.activeFoodPrefIds
+                                                .mapNotNull { FoodPreference.fromId(it)?.zhLabel }
+                                                .joinToString("，")
+                                            if (prefZh.isNotEmpty()) "，$prefZh" else ""
+                                        } else ""
+                                        speakText("我们要这个：${block.originalZh}$prefsSuffix", TravelLanguage.ZH)
+                                    },
+                                    onShowDishFullscreen = { block ->
+                                        signboard = SignboardPayload(
+                                            zh = block.originalZh,
+                                            pinyin = block.pinyin,
+                                            ru = block.translatedRu.ifBlank { strings.photoDishTitleFallback },
+                                            note = strings.photoDishShowWaiter,
+                                            attachFoodPrefs = true
+                                        )
+                                    },
+                                    onOpenReadiness = { selectedTab = 3 }
+                                )
+
+                                3 -> ReadinessScreen(
+                                    assetsState = assetsState,
+                                    updateState = updateState,
+                                    asrState = asrState,
+                                    translatorState = translatorState,
+                                    settings = settings,
+                                    selfTestLog = testLog,
+                                    micTestActive = mTestActive,
+                                    onCheckUpdates = {
+                                        app.appScope.launch {
+                                            app.appUpdater.checkForUpdates(
+                                                offlineOnly = settings.offlineOnlyMode,
+                                                silent = false
+                                            )
+                                            app.modelManager.checkAsrModelUpdates(
+                                                offlineOnly = settings.offlineOnlyMode,
+                                                silent = false
+                                            )
+                                        }
+                                    },
+                                    onInstallUpdate = { rel ->
+                                        app.appScope.launch {
+                                            app.appUpdater.downloadAndInstall(rel, settings.offlineOnlyMode)
+                                        }
+                                    },
+                                    onUpdateAsrModel = { update ->
+                                        app.appScope.launch {
+                                            val ok = app.modelManager.downloadAndInstallAsrUpdate(
+                                                update = update,
+                                                offlineOnly = settings.offlineOnlyMode,
+                                                validatePair = { asr, vad -> app.dualAsr.validatePair(asr, vad) }
+                                            )
+                                            if (ok) {
+                                                app.dualAsr.loadBothIfAvailable(forceReload = true)
+                                            }
+                                        }
+                                    },
+                                    onRetryBlockedAsset = { spec ->
+                                        app.appScope.launch {
+                                            when (spec.id) {
+                                                OfflineModelManager.HY_MT_SPEC.id -> {
+                                                    app.modelManager.clearNativeLoadGuard("hymt")
+                                                    app.translator.ensureLoaded(forceReload = true)
+                                                }
+                                                OfflineModelManager.TTS_ZH_SPEC.id -> {
+                                                    app.modelManager.clearNativeLoadGuard(spec.id)
+                                                    app.tts.reloadLanguage(TravelLanguage.ZH)
+                                                }
+                                                OfflineModelManager.TTS_RU_SPEC.id -> {
+                                                    app.modelManager.clearNativeLoadGuard(spec.id)
+                                                    app.tts.reloadLanguage(TravelLanguage.RU)
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onDownloadAll = {
+                                        app.appScope.launch {
+                                            val ok = app.modelManager.downloadAllMissing(settings.offlineOnlyMode)
+                                            if (ok) {
+                                                app.tts.reloadLanguage(TravelLanguage.ZH)
+                                                app.tts.reloadLanguage(TravelLanguage.RU)
                                                 app.translator.ensureLoaded(forceReload = true)
                                             }
-                                            OfflineModelManager.TTS_ZH_SPEC.id -> {
-                                                app.modelManager.clearNativeLoadGuard(spec.id)
-                                                app.tts.reloadLanguage(TravelLanguage.ZH)
-                                            }
-                                            OfflineModelManager.TTS_RU_SPEC.id -> {
-                                                app.modelManager.clearNativeLoadGuard(spec.id)
-                                                app.tts.reloadLanguage(TravelLanguage.RU)
+                                        }
+                                    },
+                                    onDownloadOne = { spec ->
+                                        app.appScope.launch {
+                                            val ok = app.modelManager.downloadAsset(spec, settings.offlineOnlyMode)
+                                            if (ok) {
+                                                when (spec.id) {
+                                                    OfflineModelManager.HY_MT_SPEC.id -> app.translator.ensureLoaded(forceReload = true)
+                                                    OfflineModelManager.TTS_ZH_SPEC.id -> app.tts.reloadLanguage(TravelLanguage.ZH)
+                                                    OfflineModelManager.TTS_RU_SPEC.id -> app.tts.reloadLanguage(TravelLanguage.RU)
+                                                }
                                             }
                                         }
-                                    }
-                                },
-                                onDownloadAll = {
-                                    app.appScope.launch {
-                                        val ok = app.modelManager.downloadAllMissing(settings.offlineOnlyMode)
-                                        if (ok) {
-                                            app.tts.reloadLanguage(TravelLanguage.ZH)
-                                            app.tts.reloadLanguage(TravelLanguage.RU)
-                                            app.translator.ensureLoaded(forceReload = true)
-                                        }
-                                    }
-                                },
-                                onDownloadOne = { spec ->
-                                    app.appScope.launch {
-                                        val ok = app.modelManager.downloadAsset(spec, settings.offlineOnlyMode)
-                                        if (ok) {
+                                    },
+                                    onCancelDownload = { app.modelManager.cancelActiveDownload() },
+                                    onDeleteAsset = { spec ->
+                                        app.appScope.launch {
                                             when (spec.id) {
-                                                OfflineModelManager.HY_MT_SPEC.id -> app.translator.ensureLoaded(forceReload = true)
-                                                OfflineModelManager.TTS_ZH_SPEC.id -> app.tts.reloadLanguage(TravelLanguage.ZH)
-                                                OfflineModelManager.TTS_RU_SPEC.id -> app.tts.reloadLanguage(TravelLanguage.RU)
+                                                OfflineModelManager.HY_MT_SPEC.id -> app.translator.unloadAndAwait()
+                                                OfflineModelManager.TTS_ZH_SPEC.id -> app.tts.unloadLanguage(TravelLanguage.ZH)
+                                                OfflineModelManager.TTS_RU_SPEC.id -> app.tts.unloadLanguage(TravelLanguage.RU)
                                             }
+                                            app.modelManager.deleteAsset(spec)
                                         }
-                                    }
-                                },
-                                onCancelDownload = { app.modelManager.cancelActiveDownload() },
-                                onDeleteAsset = { spec ->
-                                    app.appScope.launch {
-                                        when (spec.id) {
-                                            OfflineModelManager.HY_MT_SPEC.id -> app.translator.unloadAndAwait()
-                                            OfflineModelManager.TTS_ZH_SPEC.id -> app.tts.unloadLanguage(TravelLanguage.ZH)
-                                            OfflineModelManager.TTS_RU_SPEC.id -> app.tts.unloadLanguage(TravelLanguage.RU)
+                                    },
+                                    onDeleteLegacyModels = {
+                                        val freedBytes = app.modelManager.deleteLegacyModels()
+                                        val freedMb = freedBytes / (1024 * 1024)
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            String.format(currentStrings.freedMbFmt, freedMb),
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    },
+                                    onUnloadTranslatorNow = {
+                                        app.translator.unload()
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            currentStrings.translatorUnloadedToast,
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    },
+                                    onRunSelfTest = { runOfflineSelfTest() },
+                                    onRunMicTest = { runMicTest3Sec() },
+                                    onTestVoice = { lang ->
+                                        val sample = if (lang == TravelLanguage.ZH) {
+                                            currentStrings.voiceSampleZh
+                                        } else {
+                                            currentStrings.voiceSampleRu
                                         }
-                                        app.modelManager.deleteAsset(spec)
+                                        speakText(sample, lang)
+                                    },
+                                    onUpdateSettings = { transform ->
+                                        app.settingsRepository.updateSettings(transform)
                                     }
-                                },
-                                onDeleteLegacyModels = {
-                                    val freedBytes = app.modelManager.deleteLegacyModels()
-                                    val freedMb = freedBytes / (1024 * 1024)
-                                    Toast.makeText(this@MainActivity, "Освобождено $freedMb МБ", Toast.LENGTH_SHORT).show()
-                                },
-                                onUnloadTranslatorNow = {
-                                    app.translator.unload()
-                                    Toast.makeText(this@MainActivity, "Модель Hy-MT3 выгружена из памяти", Toast.LENGTH_SHORT).show()
-                                },
-                                onRunSelfTest = { runOfflineSelfTest() },
-                                onRunMicTest = { runMicTest3Sec() },
-                                onTestVoice = { lang ->
-                                    val sample = if (lang == TravelLanguage.ZH) {
-                                        "你好！我们去三亚旅游，完全不要辣，谢谢！"
-                                    } else {
-                                        "Привет! Офлайн переводчик Говорун Тревел готов к поездке в Санью."
-                                    }
-                                    speakText(sample, lang)
-                                },
-                                onUpdateSettings = { transform ->
-                                    app.settingsRepository.updateSettings(transform)
-                                }
-                            )
+                                )
+                            }
                         }
                     }
-                }
 
-                signboard?.let { sb ->
-                    val prefs = if (sb.attachFoodPrefs && settings.attachFoodPrefsToSignboard) {
-                        settings.activeFoodPrefIds.mapNotNull { FoodPreference.fromId(it) }
-                    } else {
-                        emptyList()
+                    signboard?.let { sb ->
+                        val prefs = if (sb.attachFoodPrefs && settings.attachFoodPrefsToSignboard) {
+                            settings.activeFoodPrefIds.mapNotNull { FoodPreference.fromId(it) }
+                        } else {
+                            emptyList()
+                        }
+                        FullscreenSignboardDialog(
+                            chineseText = sb.zh,
+                            pinyin = sb.pinyin,
+                            russianText = sb.ru,
+                            note = sb.note,
+                            foodPrefs = prefs,
+                            autoMaxBrightness = settings.autoMaxBrightnessOnSignboard,
+                            keepScreenOn = settings.keepScreenOnSignboard,
+                            autoSpeakOnOpen = settings.autoSpeakOnSignboard,
+                            showQuickReplies = settings.showQuickRepliesOnSignboard,
+                            showVolumeWarning = settings.showVolumeWarning,
+                            onSpeakChinese = { textZh -> speakText(textZh, TravelLanguage.ZH) },
+                            onQuickReplySelected = { option -> speakText(option.ru, TravelLanguage.RU) },
+                            onDismiss = { signboard = null }
+                        )
                     }
-                    FullscreenSignboardDialog(
-                        chineseText = sb.zh,
-                        pinyin = sb.pinyin,
-                        russianText = sb.ru,
-                        note = sb.note,
-                        foodPrefs = prefs,
-                        autoMaxBrightness = settings.autoMaxBrightnessOnSignboard,
-                        keepScreenOn = settings.keepScreenOnSignboard,
-                        autoSpeakOnOpen = settings.autoSpeakOnSignboard,
-                        showQuickReplies = settings.showQuickRepliesOnSignboard,
-                        showVolumeWarning = settings.showVolumeWarning,
-                        onSpeakChinese = { textZh -> speakText(textZh, TravelLanguage.ZH) },
-                        onQuickReplySelected = { option -> speakText(option.ru, TravelLanguage.RU) },
-                        onDismiss = { signboard = null }
-                    )
-                }
 
-                if (showCalculator) {
-                    PriceCalculatorSheet(
-                        yuanToRubleRate = settings.yuanToRubleRate,
-                        onSpeakOfferChinese = { amount ->
-                            speakText("${amount}块可以吗？", TravelLanguage.ZH)
-                        },
-                        onDismiss = { showCalculator = false }
-                    )
+                    if (showCalculator) {
+                        PriceCalculatorSheet(
+                            yuanToRubleRate = settings.yuanToRubleRate,
+                            onSpeakOfferChinese = { amount ->
+                                speakText("${amount}块可以吗？", TravelLanguage.ZH)
+                            },
+                            onDismiss = { showCalculator = false }
+                        )
+                    }
+
+                    if (!settings.uiLanguageSelected) {
+                        LanguagePickerDialog(
+                            onSelectLanguage = { chosen ->
+                                app.settingsRepository.updateSettings {
+                                    it.copy(uiLanguage = chosen, uiLanguageSelected = true)
+                                }
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -544,10 +588,18 @@ class MainActivity : ComponentActivity() {
         app.appUpdater.retryPendingInstallIfPermitted()
     }
 
+    override fun onPause() {
+        super.onPause()
+        // Stop mic cleanly if a call, overlay, or another app takes focus (prevents zombie LISTENING state)
+        if (handsFreeActive.value || recordingLang.value != null) {
+            stopAllVoiceInput()
+        }
+    }
+
     override fun onStop() {
         super.onStop()
-        if (handsFreeActive.value) {
-            stopHandsFree()
+        if (handsFreeActive.value || recordingLang.value != null) {
+            stopAllVoiceInput()
         }
     }
 
@@ -619,44 +671,118 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun stopAllVoiceInput() {
+        voiceSessionGen.incrementAndGet()
+        val oldHfJob = handsFreeJob
+        handsFreeJob = null
+        val oldStart = manualStartJob
+        manualStartJob = null
+        val oldFinish = manualFinishJob
+        manualFinishJob = null
+        handsFreeChunkChannel?.close()
+        handsFreeChunkChannel = null
+        handsFreeActive.value = false
+        handsFreePhase.value = HandsFreePhase.IDLE
+        handsFreeLiveLang.value = null
+        recordingLang.value = null
+        app.translator.cancelCurrent()
+        app.tts.stop()
+        enqueueVoiceCleanup(oldHfJob, oldStart, oldFinish)
+    }
+
+    private fun enqueueVoiceCleanup(vararg jobs: Job?): Job {
+        val prevCleanup = voiceCleanupJob
+        val cleanup = lifecycleScope.launch(Dispatchers.IO) {
+            withContext(NonCancellable) {
+                prevCleanup?.join()
+                for (j in jobs) {
+                    j?.cancelAndJoin()
+                }
+                recorder.cancel()
+                app.dualAsr.cancelListening()
+            }
+        }
+        voiceCleanupJob = cleanup
+        return cleanup
+    }
+
+    private fun handleRecorderError(gen: Long, message: String) {
+        lifecycleScope.launch(Dispatchers.Main) {
+            if (voiceSessionGen.get() != gen) return@launch
+            stopAllVoiceInput()
+            dialogueStatus.value = "${currentStrings.micStartError}: $message"
+        }
+    }
+
     // === MANUAL SMART / TOGGLE / HOLD RECORDING ===
 
     private fun startManualVoice(lang: TravelLanguage) {
-        if (handsFreeActive.value) stopHandsFree()
         if (!hasMicPerm.value) {
             micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
             return
         }
         if (recordingLang.value != null) return
 
-        val token = manualSessionToken.incrementAndGet()
+        val prevHfJob = if (handsFreeActive.value || handsFreeJob != null) {
+            val j = handsFreeJob
+            handsFreeJob = null
+            handsFreeChunkChannel?.close()
+            handsFreeChunkChannel = null
+            handsFreeActive.value = false
+            handsFreePhase.value = HandsFreePhase.IDLE
+            handsFreeLiveLang.value = null
+            j
+        } else null
+
+        val prevStart = manualStartJob
+        val prevFinish = manualFinishJob
+        val prevCleanup = if (prevHfJob != null || prevStart != null || prevFinish != null) {
+            enqueueVoiceCleanup(prevHfJob, prevStart, prevFinish)
+        } else {
+            voiceCleanupJob
+        }
+
+        val gen = voiceSessionGen.incrementAndGet()
+        app.translator.cancelCurrent()
         app.tts.stop()
         dialogueStatus.value = null
         recordingLang.value = lang
         vibrateTick()
 
-        manualStartJob?.cancel()
         manualStartJob = lifecycleScope.launch {
             try {
+                prevCleanup?.join()
+                if (!isActive || voiceSessionGen.get() != gen || recordingLang.value == null) return@launch
+
                 if (!app.dualAsr.state.value.bothReady) {
                     app.dualAsr.loadBothIfAvailable()
                 }
-                if (manualSessionToken.get() != token || recordingLang.value == null) return@launch
+                if (!isActive || voiceSessionGen.get() != gen || recordingLang.value == null) return@launch
+
                 app.dualAsr.startListening(lang, contextPhrases = buildContextPhrases())
-                if (manualSessionToken.get() != token || recordingLang.value == null) {
+                if (!isActive || voiceSessionGen.get() != gen || recordingLang.value == null) {
                     app.dualAsr.cancelListening()
                     return@launch
                 }
                 recorder.start(
                     context = this@MainActivity,
                     continuousMode = false,
-                    onChunk = { chunk -> app.dualAsr.pushChunk(chunk) },
-                    onAutoStop = { finishManualVoice() }
+                    onChunk = { chunk ->
+                        if (voiceSessionGen.get() == gen) app.dualAsr.pushChunk(chunk)
+                    },
+                    onAutoStop = {
+                        lifecycleScope.launch(Dispatchers.Main) {
+                            if (voiceSessionGen.get() == gen) finishManualVoice()
+                        }
+                    },
+                    onError = { msg -> handleRecorderError(gen, msg) }
                 )
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (t: Throwable) {
-                if (manualSessionToken.get() == token) {
+                if (voiceSessionGen.get() == gen) {
                     recordingLang.value = null
-                    dialogueStatus.value = t.message ?: "Ошибка запуска микрофона"
+                    dialogueStatus.value = t.message ?: currentStrings.micStartError
                 }
             }
         }
@@ -664,44 +790,54 @@ class MainActivity : ComponentActivity() {
 
     private fun finishManualVoice() {
         val lang = recordingLang.value ?: return
-        val token = manualSessionToken.incrementAndGet()
+        val gen = voiceSessionGen.incrementAndGet()
+        val startJob = manualStartJob
+        manualStartJob = null
         recordingLang.value = null
         vibrateTick()
 
-        lifecycleScope.launch {
+        manualFinishJob = lifecycleScope.launch {
             try {
-                manualStartJob?.join()
+                startJob?.join()
                 val rec = recorder.stop()
+                if (voiceSessionGen.get() != gen) {
+                    app.dualAsr.cancelListening()
+                    return@launch
+                }
                 if (rec.durationSec < 0.25) {
                     app.dualAsr.cancelListening()
-                    dialogueStatus.value = "Слишком коротко — скажите фразу чётче"
+                    dialogueStatus.value = currentStrings.tooShortPhrase
                     return@launch
                 }
                 val asrResult = app.dualAsr.finishListening()
                 val text = asrResult.text.trim()
                 if (text.isEmpty()) {
-                    dialogueStatus.value = "Речь не распознана — попробуйте ещё раз"
+                    dialogueStatus.value = currentStrings.speechNotRecognized
                     return@launch
                 }
-                if (manualSessionToken.get() == token) {
+                if (voiceSessionGen.get() == gen) {
                     translateAndAppend(text, lang)
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (t: Throwable) {
-                dialogueStatus.value = t.message ?: "Ошибка распознавания речи"
+                if (voiceSessionGen.get() == gen) {
+                    dialogueStatus.value = t.message ?: currentStrings.asrError
+                }
             }
         }
     }
 
     private fun cancelManualVoice() {
-        manualSessionToken.incrementAndGet()
+        voiceSessionGen.incrementAndGet()
+        val oldStart = manualStartJob
+        val oldFinish = manualFinishJob
+        manualStartJob = null
+        manualFinishJob = null
         recordingLang.value = null
         vibrateTick()
-        lifecycleScope.launch {
-            manualStartJob?.cancel()
-            recorder.cancel()
-            app.dualAsr.cancelListening()
-            dialogueStatus.value = "Запись отменена"
-        }
+        enqueueVoiceCleanup(oldStart, oldFinish)
+        dialogueStatus.value = currentStrings.recordingCancelled
     }
 
     // === HANDS-FREE AUTO RU <-> ZH MODE (NO BUTTONS) ===
@@ -712,8 +848,19 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (handsFreeActive.value) return
-        if (recordingLang.value != null) cancelManualVoice()
 
+        val oldStart = manualStartJob
+        val oldFinish = manualFinishJob
+        val oldHf = handsFreeJob
+        manualStartJob = null
+        manualFinishJob = null
+        handsFreeJob = null
+        recordingLang.value = null
+
+        val cleanup = enqueueVoiceCleanup(oldHf, oldStart, oldFinish)
+
+        val gen = voiceSessionGen.incrementAndGet()
+        app.translator.cancelCurrent()
         app.tts.stop()
         dialogueStatus.value = null
         handsFreeActive.value = true
@@ -722,25 +869,42 @@ class MainActivity : ComponentActivity() {
         handsFreeIgnoreMicUntilMs = 0L
         vibrateTick()
 
-        val channel = Channel<FloatArray>(capacity = Channel.UNLIMITED)
+        val channel = Channel<FloatArray>(
+            capacity = HANDS_FREE_CHANNEL_CAPACITY,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST
+        )
         handsFreeChunkChannel = channel
 
         handsFreeJob = lifecycleScope.launch {
             try {
+                // Ensure any previous AudioRecord/ASR cleanup completed BEFORE opening mic again
+                cleanup.join()
+                if (!isActive || !handsFreeActive.value || voiceSessionGen.get() != gen) return@launch
+
                 if (!app.dualAsr.state.value.handsFreeReady) {
-                    app.dualAsr.loadBothIfAvailable()
+                    val retryLoad = app.dualAsr.state.value.error != null
+                    app.dualAsr.loadBothIfAvailable(forceReload = retryLoad)
                 }
+                if (!isActive || !handsFreeActive.value || voiceSessionGen.get() != gen) return@launch
+
                 if (!app.dualAsr.state.value.handsFreeReady) {
-                    dialogueStatus.value = "Авто-режим пока недоступен — проверьте вкладку «Модели»"
+                    dialogueStatus.value = currentStrings.handsFreeUnavailable
                     stopHandsFree()
                     return@launch
                 }
+
                 app.dualAsr.resetVad()
+                if (!isActive || !handsFreeActive.value || voiceSessionGen.get() != gen) return@launch
 
                 recorder.start(
                     context = this@MainActivity,
                     continuousMode = true,
-                    onChunk = { chunk -> channel.trySend(chunk) }
+                    onChunk = { chunk ->
+                        if (voiceSessionGen.get() == gen && handsFreeActive.value) {
+                            channel.trySend(chunk)
+                        }
+                    },
+                    onError = { msg -> handleRecorderError(gen, msg) }
                 )
 
                 val preRoll = ArrayDeque<FloatArray>()
@@ -751,21 +915,20 @@ class MainActivity : ComponentActivity() {
                 var speechSamples = 0
                 var inSpeech = false
                 var streamingLang: TravelLanguage? = null
-                var lidAttempted = false
+                var nextLidAttemptSamples = HandsFreePolicy.EARLY_LID_SAMPLES
 
                 for (chunk in channel) {
-                    if (!isActive || !handsFreeActive.value) break
+                    if (!isActive || !handsFreeActive.value || voiceSessionGen.get() != gen) break
 
                     val now = SystemClock.elapsedRealtime()
                     if (app.tts.isSpeaking.value || now < handsFreeIgnoreMicUntilMs) {
-                        // Echo gate: ignore speaker output + short cooldown after TTS finishes
                         if (inSpeech) {
                             inSpeech = false
                             utteranceChunks.clear()
                             utteranceSamples = 0
                             silenceSamples = 0
                             speechSamples = 0
-                            lidAttempted = false
+                            nextLidAttemptSamples = HandsFreePolicy.EARLY_LID_SAMPLES
                             if (streamingLang != null) {
                                 app.dualAsr.cancelListening()
                                 streamingLang = null
@@ -785,7 +948,6 @@ class MainActivity : ComponentActivity() {
                     }
 
                     if (!inSpeech) {
-                        // Maintain 0.5 s pre-roll buffer so first syllable is never cut off
                         preRoll.addLast(chunk)
                         preRollSamples += chunk.size
                         while (preRollSamples > HandsFreePolicy.PRE_ROLL_SAMPLES && preRoll.size > 1) {
@@ -804,7 +966,7 @@ class MainActivity : ComponentActivity() {
                             }
                             preRoll.clear()
                             preRollSamples = 0
-                            lidAttempted = false
+                            nextLidAttemptSamples = HandsFreePolicy.EARLY_LID_SAMPLES
                             streamingLang = null
                             handsFreeLiveLang.value = null
                             handsFreePhase.value = HandsFreePhase.DETECTING_LANG
@@ -824,10 +986,14 @@ class MainActivity : ComponentActivity() {
 
                         if (streamingLang != null) {
                             app.dualAsr.pushChunk(chunk)
-                        } else if (!lidAttempted && utteranceSamples >= HandsFreePolicy.EARLY_LID_SAMPLES) {
-                            lidAttempted = true
+                        } else if (
+                            utteranceSamples >= nextLidAttemptSamples &&
+                            nextLidAttemptSamples <= MAX_EARLY_LID_SAMPLES
+                        ) {
+                            nextLidAttemptSamples += EARLY_LID_RETRY_STEP
                             val snapshot = mergeChunks(utteranceChunks, utteranceSamples)
                             val lidRes = app.dualAsr.detectLanguageRuZh(snapshot)
+                            if (!isActive || !handsFreeActive.value || voiceSessionGen.get() != gen) break
                             val picked = HandsFreePolicy.resolveLanguage(
                                 lid = lidRes,
                                 lastSpeakerLang = lastSpeakerLang,
@@ -860,18 +1026,26 @@ class MainActivity : ComponentActivity() {
                             utteranceSamples = 0
                             silenceSamples = 0
                             speechSamples = 0
-                            lidAttempted = false
+                            nextLidAttemptSamples = HandsFreePolicy.EARLY_LID_SAMPLES
                             streamingLang = null
                             handsFreeLiveLang.value = null
 
                             if (speechApproxMs < HandsFreePolicy.MIN_SPEECH_MS) {
                                 if (prevStreamLang != null) app.dualAsr.cancelListening()
-                                handsFreePhase.value = HandsFreePhase.LISTENING
+                                drainChannelAndResetVad(channel, preRoll)
+                                preRollSamples = 0
+                                if (handsFreeActive.value && voiceSessionGen.get() == gen) {
+                                    handsFreePhase.value = HandsFreePhase.LISTENING
+                                }
                                 continue
                             }
 
+                            if (!isActive || !handsFreeActive.value || voiceSessionGen.get() != gen) break
                             handsFreePhase.value = HandsFreePhase.TRANSLATING
+
                             val finalLid = app.dualAsr.detectLanguageRuZh(totalAudio)
+                            if (!isActive || !handsFreeActive.value || voiceSessionGen.get() != gen) break
+
                             val resolvedLang = if (prevStreamLang != null) {
                                 val switchTo = HandsFreePolicy.shouldSwitchTranscriptEngine(prevStreamLang, finalLid)
                                 switchTo ?: prevStreamLang
@@ -892,10 +1066,15 @@ class MainActivity : ComponentActivity() {
                                     app.dualAsr.finishListening()
                                 }
                             }
+                            if (!isActive || !handsFreeActive.value || voiceSessionGen.get() != gen) break
 
                             val cleanText = transcript.text.trim()
                             if (cleanText.length < 2) {
-                                handsFreePhase.value = HandsFreePhase.LISTENING
+                                drainChannelAndResetVad(channel, preRoll)
+                                preRollSamples = 0
+                                if (handsFreeActive.value && voiceSessionGen.get() == gen) {
+                                    handsFreePhase.value = HandsFreePhase.LISTENING
+                                }
                                 continue
                             }
 
@@ -907,31 +1086,46 @@ class MainActivity : ComponentActivity() {
                                 forceSpeak = speakBothWays
                             )
 
+                            if (!isActive || !handsFreeActive.value || voiceSessionGen.get() != gen) break
                             handsFreePhase.value = HandsFreePhase.COOLDOWN
                             handsFreeIgnoreMicUntilMs = SystemClock.elapsedRealtime() + HandsFreePolicy.ECHO_COOLDOWN_MS
                             delay(HandsFreePolicy.ECHO_COOLDOWN_MS)
+                            if (!isActive || !handsFreeActive.value || voiceSessionGen.get() != gen) break
+
                             // Drain stale audio recorded during TTS playback so the app never hears itself
-                            while (channel.tryReceive().isSuccess) {
-                                // discard echo frame
-                            }
-                            preRoll.clear()
+                            drainChannelAndResetVad(channel, preRoll)
                             preRollSamples = 0
-                            app.dualAsr.resetVad()
-                            if (handsFreeActive.value) {
+                            if (handsFreeActive.value && voiceSessionGen.get() == gen) {
                                 handsFreePhase.value = HandsFreePhase.LISTENING
                             }
                         }
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (t: Throwable) {
-                dialogueStatus.value = t.message ?: "Ошибка авто-режима"
-                stopHandsFree()
+                if (voiceSessionGen.get() == gen) {
+                    dialogueStatus.value = t.message ?: currentStrings.handsFreeError
+                    stopHandsFree()
+                }
             }
         }
     }
 
+    private suspend fun drainChannelAndResetVad(
+        channel: Channel<FloatArray>,
+        preRoll: ArrayDeque<FloatArray>
+    ) {
+        while (channel.tryReceive().isSuccess) {
+            // discard stale/echo frame
+        }
+        preRoll.clear()
+        app.dualAsr.resetVad()
+    }
+
     private fun stopHandsFree() {
         if (!handsFreeActive.value && handsFreeJob == null) return
+        voiceSessionGen.incrementAndGet()
         handsFreeActive.value = false
         handsFreePhase.value = HandsFreePhase.IDLE
         handsFreeLiveLang.value = null
@@ -939,11 +1133,9 @@ class MainActivity : ComponentActivity() {
         handsFreeChunkChannel = null
         val job = handsFreeJob
         handsFreeJob = null
-        lifecycleScope.launch {
-            job?.cancel()
-            recorder.cancel()
-            app.dualAsr.cancelListening()
-        }
+        app.translator.cancelCurrent()
+        app.tts.stop()
+        enqueueVoiceCleanup(job)
     }
 
     private fun mergeChunks(chunks: List<FloatArray>, total: Int): FloatArray {
@@ -972,7 +1164,7 @@ class MainActivity : ComponentActivity() {
         val targetLang = sourceLang.opposite()
         val s = app.settingsRepository.settings.value
         isTranslatingDialogue.value = true
-        dialogueStatus.value = "Перевожу офлайн…"
+        dialogueStatus.value = currentStrings.translatingOffline
         try {
             val res = app.translator.translate(
                 text = sourceText,
@@ -982,6 +1174,10 @@ class MainActivity : ComponentActivity() {
                 style = s.translationStyle,
                 glossary = buildTranslationGlossary()
             )
+            if (res.translatedText.isBlank()) {
+                dialogueStatus.value = null
+                return
+            }
             val zhText = if (sourceLang == TravelLanguage.ZH) sourceText else res.translatedText
             val msg = DialogueMessage(
                 speakerLang = sourceLang,
@@ -1000,8 +1196,11 @@ class MainActivity : ComponentActivity() {
                 if (handsFreeActive.value) handsFreePhase.value = HandsFreePhase.SPEAKING
                 speakTextBlocking(res.translatedText, targetLang)
             }
+        } catch (ce: CancellationException) {
+            dialogueStatus.value = null
+            throw ce
         } catch (t: Throwable) {
-            dialogueStatus.value = t.message ?: "Ошибка перевода"
+            dialogueStatus.value = t.message ?: currentStrings.translationError
         } finally {
             isTranslatingDialogue.value = false
         }
@@ -1012,7 +1211,7 @@ class MainActivity : ComponentActivity() {
             val targetLang = original.speakerLang.opposite()
             val s = app.settingsRepository.settings.value
             isTranslatingDialogue.value = true
-            dialogueStatus.value = "Перевожу исправленную фразу…"
+            dialogueStatus.value = currentStrings.translatingEdited
             try {
                 val res = app.translator.translate(
                     text = fixedSourceText,
@@ -1030,8 +1229,11 @@ class MainActivity : ComponentActivity() {
                 )
                 app.settingsRepository.replaceDialogueMessage(updated)
                 dialogueStatus.value = null
+            } catch (ce: CancellationException) {
+                dialogueStatus.value = null
+                throw ce
             } catch (t: Throwable) {
-                dialogueStatus.value = t.message ?: "Ошибка переперевода"
+                dialogueStatus.value = t.message ?: currentStrings.retranslationError
             } finally {
                 isTranslatingDialogue.value = false
             }
@@ -1055,7 +1257,7 @@ class MainActivity : ComponentActivity() {
         res.onFailure { err ->
             Toast.makeText(
                 this@MainActivity,
-                err.message ?: "Не удалось озвучить фразу",
+                err.message ?: currentStrings.ttsError,
                 Toast.LENGTH_SHORT
             ).show()
         }
@@ -1082,7 +1284,7 @@ class MainActivity : ComponentActivity() {
         ocrJob = lifecycleScope.launch {
             isOcrBusy.value = true
             ocrError.value = null
-            ocrStatus.value = "Распознаю иероглифы с фото (офлайн OCR)…"
+            ocrStatus.value = currentStrings.photoRecognizingStatus
             try {
                 val rec = recognize()
                 photoBitmap.value = rec.previewBitmap
@@ -1110,10 +1312,10 @@ class MainActivity : ComponentActivity() {
                     ocrBlocks.value = initial.map {
                         it.copy(
                             isTranslating = false,
-                            error = "Скачайте Hy-MT3 на вкладке «Модели» для перевода"
+                            error = currentStrings.photoNeedHyMtInline
                         )
                     }
-                    ocrStatus.value = "Распознано строк: ${initial.size} (без перевода)"
+                    ocrStatus.value = String.format(currentStrings.photoNoHyMtLinesFmt, initial.size)
                     isOcrBusy.value = false
                     return@launch
                 }
@@ -1121,8 +1323,8 @@ class MainActivity : ComponentActivity() {
                 val total = initial.size
                 for (index in initial.indices) {
                     val item = initial[index]
-                    ocrStatus.value = "Перевожу строку ${index + 1} из $total…"
-                    val updated = runCatching {
+                    ocrStatus.value = String.format(currentStrings.photoTranslatingLineFmt, index + 1, total)
+                    val updated = try {
                         val tr = app.translator.translate(
                             text = item.originalZh,
                             sourceLang = TravelLanguage.ZH,
@@ -1130,10 +1332,12 @@ class MainActivity : ComponentActivity() {
                             isMenuOcr = true
                         )
                         item.copy(translatedRu = tr.translatedText, isTranslating = false)
-                    }.getOrElse { err ->
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (err: Throwable) {
                         item.copy(
                             isTranslating = false,
-                            error = err.message ?: "Ошибка перевода строки"
+                            error = err.message ?: currentStrings.photoLineError
                         )
                     }
                     val currentList = ocrBlocks.value.toMutableList()
@@ -1142,9 +1346,11 @@ class MainActivity : ComponentActivity() {
                         ocrBlocks.value = currentList
                     }
                 }
-                ocrStatus.value = "Готово! Переведено позиций: $total"
+                ocrStatus.value = String.format(currentStrings.photoDoneLinesFmt, total)
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (t: Throwable) {
-                ocrError.value = t.message ?: "Не удалось обработать фотографию"
+                ocrError.value = t.message ?: currentStrings.photoProcessError
             } finally {
                 isOcrBusy.value = false
             }
@@ -1168,11 +1374,15 @@ class MainActivity : ComponentActivity() {
             micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
             return
         }
-        if (handsFreeActive.value) stopHandsFree()
+        if (handsFreeActive.value || recordingLang.value != null) stopAllVoiceInput()
+        val cleanup = voiceCleanupJob
+        val gen = voiceSessionGen.incrementAndGet()
         lifecycleScope.launch {
             micTestActive.value = true
-            selfTestLog.value = "Говорите в микрофон 3 секунды…"
+            selfTestLog.value = currentStrings.micTestPrompt
             try {
+                cleanup?.join()
+                if (voiceSessionGen.get() != gen) return@launch
                 var peak = 0f
                 recorder.start(
                     context = this@MainActivity,
@@ -1182,18 +1392,24 @@ class MainActivity : ComponentActivity() {
                             val a = kotlin.math.abs(s)
                             if (a > peak) peak = a
                         }
+                    },
+                    onError = { msg ->
+                        selfTestLog.value = "• Mic: ✗ $msg"
                     }
                 )
                 delay(3000L)
                 val res = recorder.stop()
                 val ok = peak > 0.03f && res.durationSec > 1.5
                 selfTestLog.value = if (ok) {
-                    "• Микрофон: ✓ сигнал отличный (пик ${String.format("%.2f", peak)}, ${String.format("%.1f с", res.durationSec)})"
+                    String.format(currentStrings.micTestOkFmt, peak, res.durationSec)
                 } else {
-                    "• Микрофон: ⚠ слишком тихий сигнал (пик ${String.format("%.2f", peak)}) — скажите громче или проверьте разрешения"
+                    String.format(currentStrings.micTestLowFmt, peak)
                 }
+            } catch (ce: CancellationException) {
+                withContext(NonCancellable) { recorder.cancel() }
+                throw ce
             } catch (t: Throwable) {
-                selfTestLog.value = "• Микрофон: ✗ ${t.message}"
+                selfTestLog.value = "• Mic: ✗ ${t.message}"
             } finally {
                 micTestActive.value = false
             }
@@ -1202,33 +1418,36 @@ class MainActivity : ComponentActivity() {
 
     private fun runOfflineSelfTest() {
         lifecycleScope.launch {
-            selfTestLog.value = "Проверяю все офлайн-движки и целостность…"
+            val s = currentStrings
+            selfTestLog.value = s.selfTestChecking
             val sb = StringBuilder()
             val asr = app.dualAsr.state.value
-            sb.appendLine("• ASR RU+ZH: ${if (asr.bothReady) "✓ обе модели в памяти" else "⚠ не все загружены"}")
-            sb.appendLine("• Автоязык (tinylid + VAD): ${if (asr.handsFreeReady) "✓ готов (режим без кнопок работает)" else "⚠ не готов"}")
-            sb.appendLine("• OCR китайский: ✓ встроен (ML Kit Bundled)")
+            sb.appendLine("${s.selfTestAsrLabel}${if (asr.bothReady) s.selfTestAsrOk else s.selfTestAsrWarn}")
+            sb.appendLine("${s.selfTestLidLabel}${if (asr.handsFreeReady) s.selfTestLidOk else s.selfTestLidWarn}")
+            sb.appendLine(s.selfTestOcrOk)
             if (app.modelManager.resolveHyMtFile() != null) {
                 val shaOk = withContext(Dispatchers.IO) { app.modelManager.verifyInstalledHyMtIntegrity() }
-                sb.appendLine("• SHA-256 Hy-MT3: ${if (shaOk) "✓ файл не повреждён" else "✗ контрольная сумма не совпала!"}")
+                sb.appendLine(if (shaOk) s.selfTestShaOk else s.selfTestShaFail)
             }
             try {
                 val t1 = app.translator.translate(
-                    text = "Пожалуйста, сделайте это блюдо совсем не острым и без кинзы.",
+                    text = s.selfTestSampleRu,
                     sourceLang = TravelLanguage.RU,
                     targetLang = TravelLanguage.ZH,
                     style = app.settingsRepository.settings.value.translationStyle,
                     glossary = buildTranslationGlossary()
                 )
-                sb.appendLine("• Перевод RU→ZH (${t1.elapsedMs} мс): ${t1.translatedText}")
+                sb.appendLine("• RU→ZH (${t1.elapsedMs} ms): ${t1.translatedText}")
                 val t2 = app.translator.translate(
-                    text = "请问到亚龙湾打车大概多少钱？",
+                    text = s.selfTestSampleZh,
                     sourceLang = TravelLanguage.ZH,
                     targetLang = TravelLanguage.RU
                 )
-                sb.appendLine("• Перевод ZH→RU (${t2.elapsedMs} мс): ${t2.translatedText}")
+                sb.appendLine("• ZH→RU (${t2.elapsedMs} ms): ${t2.translatedText}")
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (t: Throwable) {
-                sb.appendLine("• Перевод Hy-MT3: ✗ ${t.message}")
+                sb.appendLine("${s.selfTestErrorLabel}${t.message}")
             }
             selfTestLog.value = sb.toString().trim()
         }

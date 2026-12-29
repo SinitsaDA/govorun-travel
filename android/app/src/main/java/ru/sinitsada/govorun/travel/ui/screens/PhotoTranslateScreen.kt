@@ -83,6 +83,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.launch
 import ru.sinitsada.govorun.travel.model.OcrBlockResult
+import ru.sinitsada.govorun.travel.ui.i18n.LocalAppStrings
 import ru.sinitsada.govorun.travel.ui.theme.TravelAmber
 import java.io.File
 import kotlin.math.roundToInt
@@ -109,6 +110,7 @@ fun PhotoTranslateScreen(
     onOpenReadiness: () -> Unit
 ) {
     val context = LocalContext.current
+    val s = LocalAppStrings.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
@@ -130,12 +132,12 @@ fun PhotoTranslateScreen(
         ) {
             Column {
                 Text(
-                    text = "Фото меню и вывесок",
+                    text = s.photoTitle,
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "Офлайн OCR + перевод Hy-MT3",
+                    text = s.photoSubtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -147,7 +149,7 @@ fun PhotoTranslateScreen(
                 }) {
                     Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Новое фото")
+                    Text(s.photoNew)
                 }
             }
         }
@@ -159,7 +161,7 @@ fun PhotoTranslateScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = "Чтение иероглифов с фото (OCR) уже работает, но для перевода на русский скачайте Hy-MT3 на вкладке «Модели».",
+                    text = s.photoHyMtBanner,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onErrorContainer,
                     modifier = Modifier.padding(12.dp)
@@ -230,7 +232,7 @@ fun PhotoTranslateScreen(
                         }) {
                             Icon(
                                 imageVector = if (flashOn) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
-                                contentDescription = "Вспышка",
+                                contentDescription = s.photoFlashDesc,
                                 tint = Color.White
                             )
                         }
@@ -244,7 +246,7 @@ fun PhotoTranslateScreen(
                             .padding(bottom = 14.dp)
                     ) {
                         Text(
-                            text = "Наведите на меню или табличку с иероглифами",
+                            text = s.photoAimHint,
                             color = Color.White,
                             style = MaterialTheme.typography.labelMedium,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
@@ -270,12 +272,12 @@ fun PhotoTranslateScreen(
                             )
                             Spacer(Modifier.height(12.dp))
                             Text(
-                                text = "Разрешите доступ к камере, чтобы фотографировать китайское меню, или выберите готовое фото из галереи.",
+                                text = s.photoCamPermText,
                                 style = MaterialTheme.typography.bodyMedium
                             )
                             Spacer(Modifier.height(14.dp))
                             Button(onClick = onRequestCameraPermission) {
-                                Text("Разрешить камеру")
+                                Text(s.photoAllowCam)
                             }
                         }
                     }
@@ -296,7 +298,7 @@ fun PhotoTranslateScreen(
                 ) {
                     Icon(Icons.Rounded.PhotoLibrary, contentDescription = null)
                     Spacer(Modifier.width(6.dp))
-                    Text("Из галереи")
+                    Text(s.photoFromGallery)
                 }
 
                 Button(
@@ -323,13 +325,13 @@ fun PhotoTranslateScreen(
                         .weight(1.35f)
                         .height(56.dp)
                         .semantics(mergeDescendants = true) {
-                            contentDescription = "Сфотографировать и перевести меню"
+                            contentDescription = s.photoCaptureDesc
                         },
                     shape = RoundedCornerShape(16.dp)
                 ) {
                     Icon(Icons.Rounded.CameraAlt, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
-                    Text("Снять и перевести", fontWeight = FontWeight.Bold)
+                    Text(s.photoCapture, fontWeight = FontWeight.Bold)
                 }
             }
         } else {
@@ -385,7 +387,7 @@ fun PhotoTranslateScreen(
 
                     Image(
                         bitmap = imgBitmap,
-                        contentDescription = "Сфотографированное меню",
+                        contentDescription = s.photoMenuDesc,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize()
                     )
@@ -437,7 +439,7 @@ fun PhotoTranslateScreen(
                             .padding(8.dp)
                     ) {
                         Text(
-                            text = if (scale > 1.05f) "2× тап — сброс" else "Нажмите рамку / зум",
+                            text = if (scale > 1.05f) s.photoResetZoom else s.photoTapBoxZoom,
                             color = Color.White,
                             fontSize = 11.sp,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
@@ -472,7 +474,7 @@ fun PhotoTranslateScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "Иероглифы на фото не найдены. Попробуйте снять ближе и при лучшем свете.",
+                        text = s.photoNoText,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
@@ -516,6 +518,7 @@ private fun OcrTranslationCard(
     onSpeakWantThis: () -> Unit,
     onShowFullscreen: () -> Unit
 ) {
+    val s = LocalAppStrings.current
     Card(
         onClick = {
             onSelect()
@@ -586,7 +589,7 @@ private fun OcrTranslationCard(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.width(8.dp))
-                        Text("Перевожу…", style = MaterialTheme.typography.bodySmall)
+                        Text(s.photoTranslating, style = MaterialTheme.typography.bodySmall)
                     }
                 }
                 block.error != null -> {
@@ -611,12 +614,12 @@ private fun OcrTranslationCard(
                 TextButton(onClick = onSpeakWantThis) {
                     Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("«Хочу это»")
+                    Text(s.photoWantThis)
                 }
                 TextButton(onClick = onShowFullscreen) {
                     Icon(Icons.Rounded.Fullscreen, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Показать")
+                    Text(s.show)
                 }
             }
         }

@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -62,7 +63,9 @@ import ru.sinitsada.govorun.travel.model.TranslationStyle
 import ru.sinitsada.govorun.travel.model.TravelLanguage
 import ru.sinitsada.govorun.travel.model.TravelSettings
 import ru.sinitsada.govorun.travel.model.TtsBackendMode
+import ru.sinitsada.govorun.travel.model.UiLanguage
 import ru.sinitsada.govorun.travel.translate.TranslatorState
+import ru.sinitsada.govorun.travel.ui.i18n.LocalAppStrings
 import ru.sinitsada.govorun.travel.ui.theme.TravelAmber
 import ru.sinitsada.govorun.travel.ui.theme.TravelJadeGreen
 
@@ -92,6 +95,7 @@ fun ReadinessScreen(
     onUpdateSettings: ((TravelSettings) -> TravelSettings) -> Unit
 ) {
     val context = LocalContext.current
+    val s = LocalAppStrings.current
     val isDownloading = assetsState.activeDownloadId != null
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }
     val volumePct = remember(selfTestLog) {
@@ -106,6 +110,46 @@ fun ReadinessScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // === UI LANGUAGE SELECTOR ===
+        item(key = "ui_language", contentType = "settings") {
+            Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.Language, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Text(
+                            text = s.languageCardTitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        for (lang in UiLanguage.entries) {
+                            FilterChip(
+                                selected = settings.uiLanguage == lang,
+                                onClick = {
+                                    onUpdateSettings {
+                                        it.copy(uiLanguage = lang, uiLanguageSelected = true)
+                                    }
+                                },
+                                label = { Text(lang.nativeName, fontWeight = FontWeight.SemiBold) }
+                            )
+                        }
+                    }
+                    Text(
+                        text = s.languageCardSubtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
         // === READY BANNER ===
         item(key = "banner", contentType = "banner") {
             Card(
@@ -131,15 +175,15 @@ fun ReadinessScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = if (assetsState.isFullyReadyForChina) {
-                                    "Готово к вылету в Санью (100% офлайн)"
+                                    s.readyBannerTitle
                                 } else {
-                                    "Подготовка к Китаю перед вылетом"
+                                    s.prepareBannerTitle
                                 },
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "Говорун Тревел v${BuildConfig.VERSION_NAME} · tinyasr 27a9038 (ABI v9)",
+                                text = "${s.appDisplayName} v${BuildConfig.VERSION_NAME} · tinyasr 27a9038 (ABI v9)",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -147,9 +191,9 @@ fun ReadinessScreen(
                     }
                     Text(
                         text = if (assetsState.isFullyReadyForChina) {
-                            "Все нейросети речи, автоопределения языка, перевода Hy-MT3, компактной озвучки int8 и чтения меню внутри телефона."
+                            s.readyBannerDesc
                         } else {
-                            "Скачайте дома по Wi-Fi нейросеть-переводчик Hy-MT3 (1,35 ГБ) и компактные голоса int8 (~34 МБ вместо 128 МБ)."
+                            s.prepareBannerDesc
                         },
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -157,7 +201,7 @@ fun ReadinessScreen(
                     if (isDownloading) {
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = assetsState.stageMessage ?: "Загрузка…",
+                            text = assetsState.stageMessage ?: s.loadingGeneric,
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -173,11 +217,11 @@ fun ReadinessScreen(
                             val mbDone = assetsState.downloadedBytes / (1024.0 * 1024.0)
                             val mbTot = assetsState.totalBytes / (1024.0 * 1024.0)
                             Text(
-                                text = String.format("%.0f / %.0f МБ (%.0f%%)", mbDone, mbTot, assetsState.downloadFraction * 100f),
+                                text = String.format("%.0f / %.0f %s (%.0f%%)", mbDone, mbTot, s.mbUnit, assetsState.downloadFraction * 100f),
                                 style = MaterialTheme.typography.labelSmall
                             )
                             OutlinedButton(onClick = onCancelDownload) {
-                                Text("Отменить")
+                                Text(s.cancel)
                             }
                         }
                     } else if (!assetsState.isFullyReadyForChina) {
@@ -189,7 +233,7 @@ fun ReadinessScreen(
                         ) {
                             Icon(Icons.Rounded.CloudDownload, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
-                            Text("Скачать всё для поездки (~1,38 ГБ)", fontWeight = FontWeight.Bold)
+                            Text(s.downloadAllBtn, fontWeight = FontWeight.Bold)
                         }
                     }
                     Row(
@@ -201,12 +245,12 @@ fun ReadinessScreen(
                             enabled = !updateState.isChecking && !assetsState.isCheckingAsrUpdates && !updateState.isDownloading && !settings.offlineOnlyMode,
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text(if (updateState.isChecking || assetsState.isCheckingAsrUpdates) "Проверяю…" else "Проверить обновления")
+                            Text(if (updateState.isChecking || assetsState.isCheckingAsrUpdates) s.checkingUpdates else s.checkUpdatesBtn)
                         }
                         val avail = updateState.availableRelease
                         if (avail != null && !updateState.isDownloading) {
                             Button(onClick = { onInstallUpdate(avail) }, enabled = !settings.offlineOnlyMode) {
-                                Text("Обновить v${avail.version}")
+                                Text(String.format(s.updateToVersionFmt, avail.version))
                             }
                         }
                     }
@@ -253,7 +297,7 @@ fun ReadinessScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Доступны обновления моделей речи (ABI v9)", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
+                        Text(s.asrUpdatesAvailable, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
                         for (upd in assetsState.remoteAsrUpdates) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -262,7 +306,7 @@ fun ReadinessScreen(
                             ) {
                                 val mb = upd.sizeBytes / (1024.0 * 1024.0)
                                 Text(
-                                    text = String.format("%s (%.1f МБ)", upd.id, mb),
+                                    text = String.format("%s (%.1f %s)", upd.id, mb, s.mbUnit),
                                     style = MaterialTheme.typography.bodySmall,
                                     modifier = Modifier.weight(1f)
                                 )
@@ -270,7 +314,7 @@ fun ReadinessScreen(
                                     onClick = { onUpdateAsrModel(upd) },
                                     enabled = !isDownloading && !settings.offlineOnlyMode
                                 ) {
-                                    Text("Обновить")
+                                    Text(s.update)
                                 }
                             }
                         }
@@ -291,11 +335,11 @@ fun ReadinessScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                            Text("Найдены старые модели v1.0", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
-                            Text("Можно удалить старый HY-MT1.5 и большие голоса TTS, чтобы освободить ~1,2 ГБ.", style = MaterialTheme.typography.bodySmall)
+                            Text(s.legacyFoundTitle, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
+                            Text(s.legacyFoundDesc, style = MaterialTheme.typography.bodySmall)
                         }
                         FilledTonalButton(onClick = onDeleteLegacyModels) {
-                            Text("Удалить")
+                            Text(s.delete)
                         }
                     }
                 }
@@ -331,11 +375,16 @@ fun ReadinessScreen(
         // === BUILT-IN MODULES ===
         item(key = "builtin_asr", contentType = "module_card") {
             BuiltInModuleCard(
-                title = "Распознавание речи RU + ZH + Автоязык",
+                title = s.builtinAsrTitle,
                 subtitle = if (asrState.handsFreeReady) {
-                    "RU, ZH, Silero VAD и tinylid загружены в память — 0 мс переключения и авто-режим без кнопок."
+                    s.builtinAsrReady
                 } else {
-                    "Вшито в приложение. RU=${if (assetsState.asrRuReady) "OK" else "нет"}, ZH=${if (assetsState.asrZhReady) "OK" else "нет"}, Авто=${if (assetsState.lidReady) "OK" else "нет"}."
+                    String.format(
+                        s.builtinAsrPartialFmt,
+                        if (assetsState.asrRuReady) s.yesWord else s.noWord,
+                        if (assetsState.asrZhReady) s.yesWord else s.noWord,
+                        if (assetsState.lidReady) s.yesWord else s.noWord
+                    )
                 },
                 ready = assetsState.handsFreeModelsReady
             )
@@ -343,8 +392,8 @@ fun ReadinessScreen(
 
         item(key = "builtin_ocr", contentType = "module_card") {
             BuiltInModuleCard(
-                title = "Чтение иероглифов с фото (OCR)",
-                subtitle = "Встроено (~4 МБ), работает без Google Play Services и без интернета.",
+                title = s.builtinOcrTitle,
+                subtitle = s.builtinOcrDesc,
                 ready = true
             )
         }
@@ -361,13 +410,13 @@ fun ReadinessScreen(
                 val isBlocked = spec.id in assetsState.blockedNativeKeys
                 val extraStatus = if (spec.id == OfflineModelManager.HY_MT_SPEC.id) {
                     when (translatorState) {
-                        is TranslatorState.Ready -> " · В памяти"
-                        is TranslatorState.Loading -> " · Загрузка…"
-                        is TranslatorState.Error -> " · Ошибка: ${translatorState.message}"
-                        else -> " · Выгружена (сон)"
+                        is TranslatorState.Ready -> " · ${s.moduleInMemory}"
+                        is TranslatorState.Loading -> " · ${s.moduleLoading}"
+                        is TranslatorState.Error -> " · ${s.moduleErrorPrefix}${translatorState.message}"
+                        else -> " · ${s.moduleSleeping}"
                     }
                 } else if (isBlocked) {
-                    " · Загрузка заблокирована после сбоя"
+                    " · ${s.moduleBlockedAfterCrash}"
                 } else ""
 
                 DownloadableModuleCard(
@@ -395,12 +444,16 @@ fun ReadinessScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Icon(Icons.Rounded.Verified, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Text("Полётный чеклист перед вылетом", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text(s.checklistTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     }
 
-                    ChecklistLine("Свободно места на телефоне", String.format("%.1f ГБ", freeGb), freeGb >= 2.0)
-                    ChecklistLine("Громкость мультимедиа", "$volumePct%", volumePct >= 30)
-                    ChecklistLine("Сохранён адрес отеля в «Мои места»", if (settings.customPlaces.isNotEmpty()) "Да (${settings.customPlaces.size})" else "Добавьте на «Карточках»", settings.customPlaces.isNotEmpty())
+                    ChecklistLine(s.checklistFreeSpace, String.format("%.1f %s", freeGb, s.gbUnit), freeGb >= 2.0)
+                    ChecklistLine(s.checklistVolume, "$volumePct%", volumePct >= 30)
+                    ChecklistLine(
+                        s.checklistHotelSaved,
+                        if (settings.customPlaces.isNotEmpty()) String.format(s.checklistYesCountFmt, settings.customPlaces.size) else s.checklistAddInCards,
+                        settings.customPlaces.isNotEmpty()
+                    )
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -412,7 +465,7 @@ fun ReadinessScreen(
                         ) {
                             Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Полный тест")
+                            Text(s.fullTestBtn)
                         }
                         OutlinedButton(
                             onClick = onRunMicTest,
@@ -420,7 +473,7 @@ fun ReadinessScreen(
                         ) {
                             Icon(Icons.Rounded.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(3.dp))
-                            Text(if (micTestActive) "3 с…" else "Тест микрофона")
+                            Text(if (micTestActive) "3 ${s.secondsShort}…" else s.micTestBtn)
                         }
                     }
 
@@ -429,16 +482,16 @@ fun ReadinessScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         OutlinedButton(onClick = { onTestVoice(TravelLanguage.ZH) }, modifier = Modifier.weight(1f)) {
-                            Text("Голос ZH")
+                            Text(s.voiceZhBtn)
                         }
                         OutlinedButton(onClick = { onTestVoice(TravelLanguage.RU) }, modifier = Modifier.weight(1f)) {
-                            Text("Голос RU")
+                            Text(s.voiceRuBtn)
                         }
                         OutlinedButton(
                             onClick = onUnloadTranslatorNow,
                             enabled = translatorState is TranslatorState.Ready
                         ) {
-                            Icon(Icons.Rounded.Memory, contentDescription = "Выгрузить из памяти", modifier = Modifier.size(16.dp))
+                            Icon(Icons.Rounded.Memory, contentDescription = s.unloadMemoryDesc, modifier = Modifier.size(16.dp))
                         }
                     }
 
@@ -460,9 +513,9 @@ fun ReadinessScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Быстрые наборы функций", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(s.presetsTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     Text(
-                        text = "Выберите готовый профиль или настройте каждую функцию вручную ниже.",
+                        text = s.presetsDesc,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -471,13 +524,13 @@ fun ReadinessScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         FilledTonalButton(onClick = { onUpdateSettings { it.applyFullPreset() } }) {
-                            Text("Всё включено")
+                            Text(s.presetFull)
                         }
                         OutlinedButton(onClick = { onUpdateSettings { it.applyMinimalPreset() } }) {
-                            Text("Минимализм")
+                            Text(s.presetMinimal)
                         }
                         OutlinedButton(onClick = { onUpdateSettings { it.applyBatteryPreset() } }) {
-                            Text("Экономия батареи")
+                            Text(s.presetBattery)
                         }
                     }
                 }
@@ -488,9 +541,9 @@ fun ReadinessScreen(
         item(key = "settings_dialogue", contentType = "settings") {
             Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("1. Разговор и микрофон", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(s.settingsGroup1, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
 
-                    Text("Режим кнопок микрофона", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Text(s.micModeTitle, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -499,27 +552,19 @@ fun ReadinessScreen(
                             FilterChip(
                                 selected = settings.micInputMode == mode,
                                 onClick = { onUpdateSettings { it.copy(micInputMode = mode) } },
-                                label = {
-                                    Text(
-                                        when (mode) {
-                                            MicInputMode.SMART -> "Умная"
-                                            MicInputMode.TOGGLE -> "Нажатие"
-                                            MicInputMode.HOLD -> "Удержание"
-                                        }
-                                    )
-                                }
+                                label = { Text(s.micInputModeChip(mode)) }
                             )
                         }
                     }
                     Text(
-                        text = settings.micInputMode.subtitle,
+                        text = s.micInputModeSubtitle(settings.micInputMode),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
                     SettingToggleRow(
-                        title = "Кнопка «Авто — без кнопок»",
-                        subtitle = "Слушает обоих, сама замечает паузу, определяет язык (RU/ZH) и переводит",
+                        title = s.handsFreeToggleTitle,
+                        subtitle = s.handsFreeToggleDesc,
                         checked = settings.enableHandsFreeButton,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(enableHandsFreeButton = v) } }
                     )
@@ -527,7 +572,7 @@ fun ReadinessScreen(
                     if (settings.enableHandsFreeButton) {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
-                                text = "Пауза тишины в авто-режиме: ${String.format("%.1f с", settings.autoSilenceMs / 1000.0)}",
+                                text = String.format(s.autoSilenceFmt, settings.autoSilenceMs / 1000.0),
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.Medium
                             )
@@ -536,15 +581,15 @@ fun ReadinessScreen(
                                     FilterChip(
                                         selected = settings.autoSilenceMs == ms,
                                         onClick = { onUpdateSettings { it.copy(autoSilenceMs = ms) } },
-                                        label = { Text(String.format("%.1f с", ms / 1000.0)) }
+                                        label = { Text(String.format("%.1f %s", ms / 1000.0, s.secondsShort)) }
                                     )
                                 }
                             }
                         }
 
                         SettingToggleRow(
-                            title = "Автоозвучка в обе стороны (в авто-режиме)",
-                            subtitle = "Чтобы никому не приходилось нажимать кнопки (микрофон сам молчит во время речи)",
+                            title = s.autoSpeakHfTitle,
+                            subtitle = s.autoSpeakHfDesc,
                             checked = settings.autoSpeakInHandsFree,
                             onCheckedChange = { v -> onUpdateSettings { it.copy(autoSpeakInHandsFree = v) } }
                         )
@@ -553,26 +598,26 @@ fun ReadinessScreen(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
 
                     SettingToggleRow(
-                        title = "Полоса быстрых фраз над кнопками",
-                        subtitle = "«Отель», «Не острое», «Без кинзы», «Счёт», «По счётчику» в 1 нажатие",
+                        title = s.quickChipsTitle,
+                        subtitle = s.quickChipsDesc,
                         checked = settings.enableQuickChips,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(enableQuickChips = v) } }
                     )
                     SettingToggleRow(
-                        title = "Правка распознанной фразы (✎)",
-                        subtitle = "Позволяет исправить одно слово и перевести заново без повтора",
+                        title = s.editTranscriptTitle,
+                        subtitle = s.editTranscriptDesc,
                         checked = settings.enableEditTranscript,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(enableEditTranscript = v) } }
                     )
                     SettingToggleRow(
-                        title = "Умный словарь поездки",
-                        subtitle = "Подсказывает ваш отель и места движку речи и переводчику Hy-MT3",
+                        title = s.smartGlossaryTitle,
+                        subtitle = s.smartGlossaryDesc,
                         checked = settings.enableSmartGlossary,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(enableSmartGlossary = v) } }
                     )
                     SettingToggleRow(
-                        title = "Переключатель стиля («Кратко / Вежливо»)",
-                        subtitle = "Показывать на главном экране выбор стиля перевода",
+                        title = s.styleToggleTitle,
+                        subtitle = s.styleToggleDesc,
                         checked = settings.showStyleToggleInDialogue,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(showStyleToggleInDialogue = v) } }
                     )
@@ -581,19 +626,19 @@ fun ReadinessScreen(
                             FilterChip(
                                 selected = settings.translationStyle == st,
                                 onClick = { onUpdateSettings { it.copy(translationStyle = st) } },
-                                label = { Text(st.title) }
+                                label = { Text(s.translationStyleTitle(st)) }
                             )
                         }
                     }
                     SettingToggleRow(
-                        title = "Живая анимация волны голоса",
-                        subtitle = "Плавная матрица точек во время речи (как в Говоруне)",
+                        title = s.waveformTitle,
+                        subtitle = s.waveformDesc,
                         checked = settings.enableWaveformAnimation,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(enableWaveformAnimation = v) } }
                     )
                     SettingToggleRow(
-                        title = "Виброотклик при записи",
-                        subtitle = "Лёгкая вибрация на старт, стоп и отмену",
+                        title = s.hapticTitle,
+                        subtitle = s.hapticDesc,
                         checked = settings.enableHapticFeedback,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(enableHapticFeedback = v) } }
                     )
@@ -605,41 +650,41 @@ fun ReadinessScreen(
         item(key = "settings_display", contentType = "settings") {
             Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("2. Табличка и фото меню", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(s.settingsGroup2, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
 
                     SettingToggleRow(
-                        title = "Яркость 100% на табличке",
-                        subtitle = "Автоматически повышает яркость для чтения на солнце и возвращает обратно",
+                        title = s.brightnessTitle,
+                        subtitle = s.brightnessDesc,
                         checked = settings.autoMaxBrightnessOnSignboard,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(autoMaxBrightnessOnSignboard = v) } }
                     )
                     SettingToggleRow(
-                        title = "Не гасить экран на табличке",
-                        subtitle = "Экран не уснёт, пока таксист или официант читает адрес",
+                        title = s.keepScreenOnTitle,
+                        subtitle = s.keepScreenOnDesc,
                         checked = settings.keepScreenOnSignboard,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(keepScreenOnSignboard = v) } }
                     )
                     SettingToggleRow(
-                        title = "Автоозвучка при открытии таблички",
-                        subtitle = "Сразу произносит китайскую фразу вслух",
+                        title = s.autoSpeakSignboardTitle,
+                        subtitle = s.autoSpeakSignboardDesc,
                         checked = settings.autoSpeakOnSignboard,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(autoSpeakOnSignboard = v) } }
                     )
                     SettingToggleRow(
-                        title = "Кнопки быстрого ответа для китайца",
-                        subtitle = "«Да / Нет / Подождите / Напишите цену» внизу таблички",
+                        title = s.quickRepliesTitle,
+                        subtitle = s.quickRepliesDesc,
                         checked = settings.showQuickRepliesOnSignboard,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(showQuickRepliesOnSignboard = v) } }
                     )
                     SettingToggleRow(
-                        title = "Предупреждать о выключенном звуке",
-                        subtitle = "Кнопка «80%», если громкость мультимедиа на нуле",
+                        title = s.volumeWarningTitle,
+                        subtitle = s.volumeWarningDesc,
                         checked = settings.showVolumeWarning,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(showVolumeWarning = v) } }
                     )
                     SettingToggleRow(
-                        title = "Прикреплять аллергии и «не острое»",
-                        subtitle = "Добавлять выбранные предпочтения к карточкам меню",
+                        title = s.attachFoodPrefsTitle,
+                        subtitle = s.attachFoodPrefsDesc,
                         checked = settings.attachFoodPrefsToSignboard,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(attachFoodPrefsToSignboard = v) } }
                     )
@@ -647,14 +692,14 @@ fun ReadinessScreen(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
 
                     SettingToggleRow(
-                        title = "Интерактивные рамки и зум на фото меню",
-                        subtitle = "Нажмите на блюдо прямо на снимке, чтобы увидеть перевод",
+                        title = s.menuOverlayTitle,
+                        subtitle = s.menuOverlayDesc,
                         checked = settings.enableInteractiveMenuOverlay,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(enableInteractiveMenuOverlay = v) } }
                     )
                     SettingToggleRow(
-                        title = "Автопересчёт цен ¥ → ₽ в меню",
-                        subtitle = "Показывает примерную цену в рублях рядом с блюдами",
+                        title = s.priceConversionTitle,
+                        subtitle = s.priceConversionDesc,
                         checked = settings.enableAutoPriceConversion,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(enableAutoPriceConversion = v) } }
                     )
@@ -666,47 +711,47 @@ fun ReadinessScreen(
         item(key = "settings_core", contentType = "settings") {
             Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("3. Озвучка, тема и батарея", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(s.settingsGroup3, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
 
-                    Text("Тема оформления", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Text(s.themeTitle, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         for (tm in ThemeMode.entries) {
                             FilterChip(
                                 selected = settings.themeMode == tm,
                                 onClick = { onUpdateSettings { it.copy(themeMode = tm) } },
-                                label = { Text(tm.title) }
+                                label = { Text(s.themeModeTitle(tm)) }
                             )
                         }
                     }
 
                     SettingToggleRow(
-                        title = "Режим «Полностью офлайн»",
-                        subtitle = "Запрещает любые сетевые запросы (включите перед вылетом)",
+                        title = s.offlineOnlyTitle,
+                        subtitle = s.offlineOnlyDesc,
                         checked = settings.offlineOnlyMode,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(offlineOnlyMode = v) } }
                     )
                     SettingToggleRow(
-                        title = "Автоозвучка китайского перевода",
-                        subtitle = "Когда говорите вы — сразу произносит по-китайски",
+                        title = s.speakZhForRuTitle,
+                        subtitle = s.speakZhForRuDesc,
                         checked = settings.speakChineseForRussian,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(speakChineseForRussian = v) } }
                     )
                     SettingToggleRow(
-                        title = "Автоозвучка русского ответа",
-                        subtitle = "Озвучивать вслух перевод слов китайского собеседника",
+                        title = s.speakRuForZhTitle,
+                        subtitle = s.speakRuForZhDesc,
                         checked = settings.speakRussianForChinese,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(speakRussianForChinese = v) } }
                     )
                     SettingToggleRow(
-                        title = "Показывать пиньинь (транскрипцию)",
-                        subtitle = "Подсказывает чтение иероглифов латиницей (0 МБ, системный ICU)",
+                        title = s.showPinyinTitle,
+                        subtitle = s.showPinyinDesc,
                         checked = settings.showPinyin,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(showPinyin = v) } }
                     )
 
                     Column {
                         Text(
-                            text = "Скорость озвучки: ${String.format("%.2f×", settings.speechRate)}",
+                            text = String.format(s.speechRateFmt, settings.speechRate),
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.Medium
                         )
@@ -719,7 +764,7 @@ fun ReadinessScreen(
 
                     Column {
                         Text(
-                            text = "Курс для калькулятора и меню: ${String.format("%.1f", settings.yuanToRubleRate)} ₽ за 1 ¥",
+                            text = String.format(s.exchangeRateFmt, settings.yuanToRubleRate),
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.Medium
                         )
@@ -732,12 +777,17 @@ fun ReadinessScreen(
 
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
-                            text = "Автовыгрузка переводчика (экономия батареи)",
+                            text = s.autoUnloadTitle,
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.Medium
                         )
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf(0 to "Никогда", 5 to "5 мин", 15 to "15 мин", 30 to "30 мин").forEach { (min, label) ->
+                            listOf(
+                                0 to s.never,
+                                5 to "5 ${s.minutesShort}",
+                                15 to "15 ${s.minutesShort}",
+                                30 to "30 ${s.minutesShort}"
+                            ).forEach { (min, label) ->
                                 FilterChip(
                                     selected = settings.autoUnloadMinutes == min,
                                     onClick = { onUpdateSettings { it.copy(autoUnloadMinutes = min) } },
@@ -748,7 +798,7 @@ fun ReadinessScreen(
                     }
 
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("Движок озвучки", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        Text(s.ttsEngineTitle, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                         for (mode in TtsBackendMode.entries) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -756,7 +806,7 @@ fun ReadinessScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text(
-                                    text = mode.title,
+                                    text = s.ttsModeTitle(mode),
                                     style = MaterialTheme.typography.bodySmall,
                                     modifier = Modifier.weight(1f)
                                 )
@@ -827,6 +877,7 @@ private fun DownloadableModuleCard(
     onRetryBlocked: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val s = LocalAppStrings.current
     Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -837,9 +888,9 @@ private fun DownloadableModuleCard(
                 )
                 Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(spec.title, fontWeight = FontWeight.SemiBold)
+                    Text(s.assetTitle(spec), fontWeight = FontWeight.SemiBold)
                     Text(
-                        text = "${spec.humanSize}${if (installed) " · Установлено" else " · Не скачано"}$extraStatus",
+                        text = "${s.humanSize(spec)}${if (installed) " · ${s.moduleInstalled}" else " · ${s.moduleNotDownloaded}"}$extraStatus",
                         style = MaterialTheme.typography.labelSmall,
                         color = if (isBlocked) MaterialTheme.colorScheme.error else if (installed) TravelJadeGreen else MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -847,20 +898,20 @@ private fun DownloadableModuleCard(
                 if (installed) {
                     if (isBlocked) {
                         FilledTonalButton(onClick = onRetryBlocked) {
-                            Text("Повторить")
+                            Text(s.retry)
                         }
                     }
                     IconButton(onClick = onDelete) {
-                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Удалить модель")
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = s.delete)
                     }
                 } else {
                     FilledTonalButton(onClick = onDownload, enabled = !downloadDisabled) {
-                        Text("Скачать")
+                        Text(s.download)
                     }
                 }
             }
             Text(
-                text = spec.subtitle,
+                text = s.assetSubtitle(spec),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

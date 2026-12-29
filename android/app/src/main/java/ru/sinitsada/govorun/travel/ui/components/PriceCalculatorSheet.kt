@@ -27,6 +27,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import ru.sinitsada.govorun.travel.ui.i18n.LocalAppStrings
 import kotlin.math.roundToInt
 
 /**
@@ -40,6 +41,7 @@ fun PriceCalculatorSheet(
     onSpeakOfferChinese: (Int) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val s = LocalAppStrings.current
     var digits by remember { mutableStateOf("") }
     val amountCny = digits.toIntOrNull() ?: 0
     val amountRub = (amountCny * yuanToRubleRate).roundToInt()
@@ -52,7 +54,7 @@ fun PriceCalculatorSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "Калькулятор торга (¥ ↔ ₽)",
+                text = s.calcTitle,
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
@@ -75,7 +77,7 @@ fun PriceCalculatorSheet(
                         color = MaterialTheme.colorScheme.onPrimaryContainer
                     )
                     Text(
-                        text = "≈ $amountRub ₽  (курс ${String.format("%.1f", yuanToRubleRate)} ₽/¥)",
+                        text = String.format(s.calcRateFmt, amountRub, yuanToRubleRate),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
                     )
@@ -124,7 +126,7 @@ fun PriceCalculatorSheet(
                         .height(52.dp),
                     shape = RoundedCornerShape(14.dp)
                 ) {
-                    Text("Закрыть")
+                    Text(s.close)
                 }
                 Button(
                     onClick = { if (amountCny > 0) onSpeakOfferChinese(amountCny) },
@@ -135,7 +137,7 @@ fun PriceCalculatorSheet(
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
                 ) {
-                    Text("Сказать «$amountCny юаней?»", fontWeight = FontWeight.SemiBold)
+                    Text(String.format(s.calcSpeakOfferFmt, amountCny), fontWeight = FontWeight.SemiBold)
                 }
             }
             Spacer(Modifier.height(16.dp))

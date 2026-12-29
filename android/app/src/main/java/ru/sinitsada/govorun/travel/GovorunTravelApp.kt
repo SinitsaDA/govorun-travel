@@ -41,16 +41,20 @@ class GovorunTravelApp : Application() {
         tts = OfflineTtsEngine(this, modelManager)
         photoOcr = PhotoOcrEngine(this)
 
+        // Load local offline engines immediately without waiting on network update checks (important in China)
         appScope.launch {
             modelManager.ensureBundledAsrExtracted()
-            val offline = settingsRepository.settings.value.offlineOnlyMode
-            appUpdater.checkForUpdates(offlineOnly = offline, silent = true)
-            modelManager.checkAsrModelUpdates(offlineOnly = offline, silent = true)
             dualAsr.loadBothIfAvailable()
             if (modelManager.resolveHyMtFile() != null) {
                 translator.ensureLoaded()
             }
             tts.warmUpSherpaIfAvailable()
+        }
+        // Check for app and ABI v9 ASR model updates in parallel in the background
+        appScope.launch {
+            val offline = settingsRepository.settings.value.offlineOnlyMode
+            appUpdater.checkForUpdates(offlineOnly = offline, silent = true)
+            modelManager.checkAsrModelUpdates(offlineOnly = offline, silent = true)
         }
     }
 

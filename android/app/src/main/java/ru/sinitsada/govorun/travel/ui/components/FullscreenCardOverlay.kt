@@ -60,6 +60,7 @@ import androidx.compose.ui.window.DialogProperties
 import ru.sinitsada.govorun.travel.model.FoodPreference
 import ru.sinitsada.govorun.travel.model.QuickChineseReplies
 import ru.sinitsada.govorun.travel.model.QuickReplyOption
+import ru.sinitsada.govorun.travel.ui.i18n.LocalAppStrings
 
 /**
  * Giant high-contrast signboard overlay to show a taxi driver, waiter, or receptionist
@@ -83,6 +84,7 @@ fun FullscreenSignboardDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val s = LocalAppStrings.current
     val activity = context as? Activity
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }
 
@@ -165,7 +167,7 @@ fun FullscreenSignboardDialog(
                             )
                         }
                         Text(
-                            text = "Показать собеседнику",
+                            text = s.signboardTitle,
                             color = Color(0xFF94A3B8),
                             style = MaterialTheme.typography.titleSmall
                         )
@@ -175,25 +177,25 @@ fun FullscreenSignboardDialog(
                         IconButton(onClick = { flipped = !flipped }) {
                             Icon(
                                 imageVector = Icons.Rounded.ScreenRotation,
-                                contentDescription = "Перевернуть 180°",
+                                contentDescription = s.flip180,
                                 tint = if (flipped) Color(0xFFFACC15) else Color.White
                             )
                         }
                         IconButton(onClick = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             cm?.setPrimaryClip(ClipData.newPlainText("Govorun ZH", displayedZh))
-                            Toast.makeText(context, "Китайский текст скопирован", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, s.signboardCopied, Toast.LENGTH_SHORT).show()
                         }) {
                             Icon(
                                 imageVector = Icons.Rounded.ContentCopy,
-                                contentDescription = "Скопировать",
+                                contentDescription = s.copy,
                                 tint = Color.White
                             )
                         }
                         IconButton(onClick = onDismiss) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
-                                contentDescription = "Закрыть",
+                                contentDescription = s.close,
                                 tint = Color.White,
                                 modifier = Modifier.size(28.dp)
                             )
@@ -226,7 +228,7 @@ fun FullscreenSignboardDialog(
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = "Звук выключен — собеседник не услышит",
+                                    text = s.signboardVolumeMuted,
                                     color = Color(0xFFFFEDD5),
                                     style = MaterialTheme.typography.labelMedium
                                 )
@@ -318,7 +320,7 @@ fun FullscreenSignboardDialog(
                             shape = RoundedCornerShape(14.dp)
                         ) {
                             Text(
-                                text = "Ответ собеседника: ${reply.ru} (${reply.zh})",
+                                text = "${s.signboardReplyPrefix}${s.quickReplyLabel(reply)} (${reply.zh})",
                                 color = Color(0xFFDCFCE7),
                                 fontSize = 17.sp,
                                 fontWeight = FontWeight.Bold,
@@ -332,7 +334,7 @@ fun FullscreenSignboardDialog(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (showQuickReplies) {
                         Text(
-                            text = "Собеседник может нажать ответ (对方可点选回复):",
+                            text = s.signboardQuickRepliesPrompt,
                             color = Color(0xFF94A3B8),
                             style = MaterialTheme.typography.labelSmall
                         )
@@ -362,7 +364,7 @@ fun FullscreenSignboardDialog(
                                             fontSize = 16.sp
                                         )
                                         Text(
-                                            text = option.ru,
+                                            text = s.quickReplyLabel(option),
                                             color = Color(0xFFCBD5E1),
                                             fontSize = 11.sp
                                         )
@@ -390,7 +392,7 @@ fun FullscreenSignboardDialog(
                         )
                         Spacer(Modifier.size(10.dp))
                         Text(
-                            text = "Озвучить по-китайски (播放)",
+                            text = s.signboardSpeakChinese,
                             fontSize = 17.sp,
                             fontWeight = FontWeight.SemiBold
                         )

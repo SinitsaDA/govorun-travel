@@ -3,8 +3,10 @@ package ru.sinitsada.govorun.travel.asr
 import android.os.SystemClock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -47,8 +49,13 @@ class TinyAsrEngine(name: String) {
     @Volatile
     private var activeSessionHandle: Long = 0L
 
+    @Volatile
     private var chunkChannel: Channel<FloatArray>? = null
+
+    @Volatile
     private var pumpJob: Job? = null
+
+    @Volatile
     private var liveStartMs: Long = 0L
 
     private val _isReady = MutableStateFlow(false)
@@ -58,11 +65,12 @@ class TinyAsrEngine(name: String) {
     val liveTranscript: StateFlow<LiveTranscript> = _liveTranscript.asStateFlow()
 
     suspend fun load(asrFile: File, vadFile: File) {
-        cancelLiveSession()
         withContext(dispatcher) {
+            // Cancel and free any active session on the SAME thread before freeing old engine handle (prevents UAF)
+            cancelLiveSessionOnDispatcher()
             val newHandle = TinyAsrNative.nativeLoad(asrFile.absolutePath, vadFile.absolutePath)
             if (newHandle == 0L) {
-                throw IllegalStateException("Не удалось загрузить модель ${asrFile.name}")
+                throw IllegalStateException("Failed to load model ${asrFile.name}")
             }
             val old = handle
             handle = newHandle
@@ -78,12 +86,12 @@ class TinyAsrEngine(name: String) {
         beamWidth: Int = 4,
         contextPhrases: List<String> = emptyList()
     ) {
-        cancelLiveSession()
         withContext(dispatcher) {
+            cancelLiveSessionOnDispatcher()
             val h = handle
-            if (h == 0L) throw IllegalStateException("Модель распознавания речи ещё не загружена")
+            if (h == 0L) throw IllegalStateException("ASR model not loaded")
             val session = TinyAsrNative.nativeSessionStart(h, languageCode, beamWidth, false)
-            if (session == 0L) throw IllegalStateException("Не удалось запустить потоковое распознавание")
+            if (session == 0L) throw IllegalStateException("Failed to start live ASR session")
 
             if (contextPhrases.isNotEmpty()) {
                 val joined = contextPhrases
@@ -101,7 +109,10 @@ class TinyAsrEngine(name: String) {
             liveStartMs = SystemClock.elapsedRealtime()
             _liveTranscript.value = LiveTranscript()
 
-            val ch = Channel<FloatArray>(capacity = Channel.UNLIMITED)
+            val ch = Channel<FloatArray>(
+                capacity = 64,
+                onBufferOverflow = BufferOverflow.DROP_OLDEST
+            )
             chunkChannel = ch
             pumpJob = scope.launch {
                 for (chunk in ch) {
@@ -149,7 +160,14 @@ class TinyAsrEngine(name: String) {
         chunkChannel = null
         pumpJob = null
         ch?.close()
-        job?.join()
+        try {
+            job?.join()
+        } catch (t: Throwable) {
+            withContext(NonCancellable + dispatcher) {
+                cancelLiveSessionOnDispatcher()
+            }
+            throw t
+        }
 
         return withContext(dispatcher) {
             val s = activeSessionHandle
@@ -173,14 +191,24 @@ class TinyAsrEngine(name: String) {
         pumpJob = null
         ch?.cancel()
         job?.cancel()
-        withContext(dispatcher) {
-            val s = activeSessionHandle
-            activeSessionHandle = 0L
-            if (s != 0L) {
-                TinyAsrNative.nativeSessionCancel(s)
-            }
-            _liveTranscript.value = LiveTranscript()
+        withContext(NonCancellable + dispatcher) {
+            cancelLiveSessionOnDispatcher()
         }
+    }
+
+    private fun cancelLiveSessionOnDispatcher() {
+        val ch = chunkChannel
+        val job = pumpJob
+        chunkChannel = null
+        pumpJob = null
+        ch?.cancel()
+        job?.cancel()
+        val s = activeSessionHandle
+        activeSessionHandle = 0L
+        if (s != 0L) {
+            TinyAsrNative.nativeSessionCancel(s)
+        }
+        _liveTranscript.value = LiveTranscript()
     }
 
     suspend fun validatePair(asrFile: File, vadFile: File) {
@@ -193,6 +221,12 @@ class TinyAsrEngine(name: String) {
     }
 
     fun release() {
+        val ch = chunkChannel
+        val job = pumpJob
+        chunkChannel = null
+        pumpJob = null
+        ch?.cancel()
+        job?.cancel()
         executor.execute {
             val s = activeSessionHandle
             activeSessionHandle = 0L

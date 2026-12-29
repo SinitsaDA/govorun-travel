@@ -4,6 +4,13 @@ import kotlinx.serialization.Serializable
 import java.util.UUID
 
 @Serializable
+enum class UiLanguage(val code: String, val nativeName: String) {
+    RU(code = "ru", nativeName = "Русский"),
+    EN(code = "en", nativeName = "English"),
+    ZH(code = "zh", nativeName = "中文")
+}
+
+@Serializable
 enum class TravelLanguage(
     val code: String,
     val russianName: String,
@@ -159,6 +166,10 @@ data class DialogueMessage(
 
 @Serializable
 data class TravelSettings(
+    // UI language & first-launch picker
+    val uiLanguage: UiLanguage = UiLanguage.RU,
+    val uiLanguageSelected: Boolean = false,
+
     // Core offline & appearance
     val offlineOnlyMode: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,

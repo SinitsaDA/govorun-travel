@@ -78,6 +78,7 @@ import ru.sinitsada.govorun.travel.model.TravelLanguage
 import ru.sinitsada.govorun.travel.model.TravelSettings
 import ru.sinitsada.govorun.travel.translate.TranslatorState
 import ru.sinitsada.govorun.travel.ui.components.VoiceWaveVisualizer
+import ru.sinitsada.govorun.travel.ui.i18n.LocalAppStrings
 import ru.sinitsada.govorun.travel.ui.theme.TravelAmber
 import ru.sinitsada.govorun.travel.ui.theme.TravelChinaCrimson
 import ru.sinitsada.govorun.travel.ui.theme.TravelJadeGreen
@@ -91,6 +92,7 @@ fun DialogueScreen(
     handsFreePhase: HandsFreePhase,
     handsFreeActive: Boolean,
     handsFreeReady: Boolean,
+    asrError: String?,
     levelProvider: () -> Float,
     liveTranscriptText: String,
     isTranslating: Boolean,
@@ -112,6 +114,7 @@ fun DialogueScreen(
     onOpenReadiness: () -> Unit,
     onOpenPhrasebook: () -> Unit
 ) {
+    val s = LocalAppStrings.current
     val latestMessage = messages.lastOrNull()
     var showTypeDialog by remember { mutableStateOf(false) }
     var typedInput by remember { mutableStateOf("") }
@@ -224,10 +227,10 @@ fun DialogueScreen(
                                     }
                                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                         IconButton(onClick = { onSpeak(latestMessage.chineseText, TravelLanguage.ZH) }) {
-                                            Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = "Озвучить")
+                                            Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = s.speak)
                                         }
                                         IconButton(onClick = { onShowFullscreen(latestMessage) }) {
-                                            Icon(Icons.Rounded.Fullscreen, contentDescription = "Крупно")
+                                            Icon(Icons.Rounded.Fullscreen, contentDescription = s.showLarge)
                                         }
                                     }
                                 }
@@ -242,7 +245,7 @@ fun DialogueScreen(
                                     )
                                     Spacer(Modifier.height(2.dp))
                                     Text(
-                                        text = "Экран собеседника (中文)",
+                                        text = s.interlocutorScreenCaption,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -309,10 +312,10 @@ fun DialogueScreen(
                             )
                             Text(
                                 text = when {
-                                    !hyMtReady -> "Модели"
-                                    translatorState is TranslatorState.Ready -> "Офлайн"
-                                    translatorState is TranslatorState.Loading -> "Загрузка"
-                                    else -> "Сон"
+                                    !hyMtReady -> s.statusModels
+                                    translatorState is TranslatorState.Ready -> s.statusOffline
+                                    translatorState is TranslatorState.Loading -> s.statusLoading
+                                    else -> s.statusSleep
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
@@ -337,7 +340,7 @@ fun DialogueScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.ScreenRotation,
-                                contentDescription = "Перевернуть 180°",
+                                contentDescription = s.flip180,
                                 modifier = Modifier.size(14.dp),
                                 tint = if (settings.flipTopHalf) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -360,7 +363,7 @@ fun DialogueScreen(
                             }
                         ) {
                             Text(
-                                text = settings.translationStyle.shortTitle,
+                                text = s.translationStyleShort(settings.translationStyle),
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
@@ -378,14 +381,14 @@ fun DialogueScreen(
                         },
                         modifier = Modifier.size(36.dp)
                     ) {
-                        Icon(Icons.Rounded.Keyboard, contentDescription = "Ввести текстом", modifier = Modifier.size(20.dp))
+                        Icon(Icons.Rounded.Keyboard, contentDescription = s.typeTextDesc, modifier = Modifier.size(20.dp))
                     }
                     if (messages.isNotEmpty()) {
                         IconButton(
                             onClick = onClearDialogue,
                             modifier = Modifier.size(36.dp)
                         ) {
-                            Icon(Icons.Rounded.DeleteSweep, contentDescription = "Очистить диалог", modifier = Modifier.size(20.dp))
+                            Icon(Icons.Rounded.DeleteSweep, contentDescription = s.clearDialogueDesc, modifier = Modifier.size(20.dp))
                         }
                     }
                 }
@@ -409,7 +412,7 @@ fun DialogueScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "Модель переводчика Hy-MT3 ещё не скачана. Нажмите сюда → вкладка «Модели», чтобы скачать по Wi-Fi.",
+                        text = s.hyMtMissingBanner,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onErrorContainer,
                         modifier = Modifier.padding(10.dp)
@@ -447,9 +450,9 @@ fun DialogueScreen(
                         ) {
                             Text(
                                 text = when {
-                                    handsFreeActive -> handsFreePhase.ruLabel
-                                    recordingLang == TravelLanguage.ZH -> "Слушаю китайский…"
-                                    else -> "Слушаю русский…"
+                                    handsFreeActive -> s.handsFreePhaseLabel(handsFreePhase)
+                                    recordingLang == TravelLanguage.ZH -> s.listeningChinese
+                                    else -> s.listeningRussian
                                 },
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.primary,
@@ -457,7 +460,7 @@ fun DialogueScreen(
                             )
                             Spacer(Modifier.height(10.dp))
                             Text(
-                                text = liveTranscriptText.ifBlank { "Говорите свободно…" },
+                                text = liveTranscriptText.ifBlank { s.speakFreely },
                                 fontSize = 23.sp,
                                 lineHeight = 30.sp,
                                 fontWeight = FontWeight.Medium,
@@ -498,9 +501,9 @@ fun DialogueScreen(
                             Spacer(Modifier.height(8.dp))
                             Text(
                                 text = if (settings.enableHandsFreeButton) {
-                                    "Нажмите «Авто — без кнопок» и просто говорите по очереди. Программа сама услышит паузу, определит язык, переведёт и озвучит!"
+                                    s.dialogueEmptyWithHandsFree
                                 } else {
-                                    "Нажмите RU или 中文 внизу — можно и коротким тапом, и удержанием."
+                                    s.dialogueEmptyManualOnly
                                 },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -557,7 +560,7 @@ fun DialogueScreen(
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     Icon(Icons.Rounded.Hotel, contentDescription = null, modifier = Modifier.size(14.dp))
-                                    Text("+ Отель", style = MaterialTheme.typography.labelMedium)
+                                    Text(s.addHotelChip, style = MaterialTheme.typography.labelMedium)
                                 }
                             }
                         }
@@ -573,7 +576,11 @@ fun DialogueScreen(
                             }
                         ) {
                             Text(
-                                text = if (card.isCustom) "🏠 ${card.ru}" else card.ru.removeSuffix(", пожалуйста!").removeSuffix(", пожалуйста"),
+                                text = when {
+                                    card.isCustom -> "🏠 ${card.ru}"
+                                    s.uiLanguage == ru.sinitsada.govorun.travel.model.UiLanguage.ZH -> card.zh.take(10)
+                                    else -> card.ru.removeSuffix(", пожалуйста!").removeSuffix(", пожалуйста")
+                                },
                                 style = MaterialTheme.typography.labelMedium,
                                 maxLines = 1,
                                 modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
@@ -585,16 +592,18 @@ fun DialogueScreen(
 
             // === HANDS-FREE AUTO CONVERSATION BAR ===
             if (settings.enableHandsFreeButton && recordingLang == null) {
+                val hasError = !handsFreeActive && !handsFreeReady && !asrError.isNullOrBlank()
+                val accent = if (hasError) MaterialTheme.colorScheme.error else TravelJadeGreen
                 Surface(
                     onClick = onToggleHandsFree,
                     shape = RoundedCornerShape(16.dp),
-                    color = if (handsFreeActive) TravelJadeGreen else TravelJadeGreen.copy(alpha = 0.13f),
+                    color = if (handsFreeActive) accent else accent.copy(alpha = 0.13f),
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(50.dp)
                         .border(
                             width = if (handsFreeActive) 0.dp else 1.dp,
-                            color = TravelJadeGreen.copy(alpha = 0.45f),
+                            color = accent.copy(alpha = 0.45f),
                             shape = RoundedCornerShape(16.dp)
                         )
                 ) {
@@ -613,16 +622,17 @@ fun DialogueScreen(
                             Icon(
                                 imageVector = if (handsFreeActive) Icons.Rounded.Stop else Icons.Rounded.AutoAwesome,
                                 contentDescription = null,
-                                tint = if (handsFreeActive) Color.White else TravelJadeGreen,
+                                tint = if (handsFreeActive) Color.White else accent,
                                 modifier = Modifier.size(20.dp)
                             )
                             Text(
                                 text = when {
-                                    handsFreeActive -> handsFreePhase.ruLabel
-                                    handsFreeReady -> "Авто — без кнопок (RU ↔ ZH)"
-                                    else -> "Авто (загрузка модели языка…)"
+                                    handsFreeActive -> s.handsFreePhaseLabel(handsFreePhase)
+                                    handsFreeReady -> s.handsFreeIdleReady
+                                    hasError -> s.handsFreeRetry
+                                    else -> s.handsFreeLoading
                                 },
-                                color = if (handsFreeActive) Color.White else TravelJadeGreen,
+                                color = if (handsFreeActive) Color.White else accent,
                                 fontWeight = FontWeight.Bold,
                                 style = MaterialTheme.typography.labelLarge
                             )
@@ -663,7 +673,7 @@ fun DialogueScreen(
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
                                 Icons.Rounded.Close,
-                                contentDescription = "Отменить запись",
+                                contentDescription = s.cancelRecordingDesc,
                                 tint = MaterialTheme.colorScheme.onSurface
                             )
                         }
@@ -688,7 +698,7 @@ fun DialogueScreen(
                             Icon(Icons.Rounded.Stop, contentDescription = null, tint = Color.White, modifier = Modifier.size(24.dp))
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = String.format("Стоп и перевод (%02d:%02d)", elapsedSec / 60, elapsedSec % 60),
+                                text = String.format(s.stopAndTranslateFmt, elapsedSec / 60, elapsedSec % 60),
                                 color = Color.White,
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.Bold
@@ -698,16 +708,16 @@ fun DialogueScreen(
                 }
             } else {
                 val hintSuffix = when (settings.micInputMode) {
-                    MicInputMode.SMART -> "тап / удерж."
-                    MicInputMode.TOGGLE -> "нажмите"
-                    MicInputMode.HOLD -> "держите"
+                    MicInputMode.SMART -> s.micTapHold
+                    MicInputMode.TOGGLE -> s.micTap
+                    MicInputMode.HOLD -> s.micHold
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     SmartSpeakButton(
-                        title = "Русский",
+                        title = s.micRuTitle,
                         subtitle = hintSuffix,
                         accentColor = TravelOceanBlue,
                         enabled = !handsFreeActive,
@@ -738,7 +748,7 @@ fun DialogueScreen(
     if (showTypeDialog) {
         AlertDialog(
             onDismissRequest = { showTypeDialog = false },
-            title = { Text("Перевести текстом") },
+            title = { Text(s.typeDialogTitle) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -759,7 +769,7 @@ fun DialogueScreen(
                         value = typedInput,
                         onValueChange = { typedInput = it },
                         label = {
-                            Text(if (typedLang == TravelLanguage.RU) "Фраза на русском" else "Фраза на китайском")
+                            Text(if (typedLang == TravelLanguage.RU) s.typeLabelRu else s.typeLabelZh)
                         },
                         modifier = Modifier.fillMaxWidth(),
                         minLines = 2
@@ -774,11 +784,11 @@ fun DialogueScreen(
                         showTypeDialog = false
                     }
                 ) {
-                    Text("Перевести")
+                    Text(s.translate)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showTypeDialog = false }) { Text("Отмена") }
+                TextButton(onClick = { showTypeDialog = false }) { Text(s.cancel) }
             }
         )
     }
@@ -786,13 +796,13 @@ fun DialogueScreen(
     editingMessage?.let { msg ->
         AlertDialog(
             onDismissRequest = { editingMessage = null },
-            title = { Text("Поправить фразу и перевести") },
+            title = { Text(s.editDialogTitle) },
             text = {
                 OutlinedTextField(
                     value = editedText,
                     onValueChange = { editedText = it },
                     label = {
-                        Text(if (msg.speakerLang == TravelLanguage.RU) "Исходник (русский)" else "Исходник (中文)")
+                        Text(if (msg.speakerLang == TravelLanguage.RU) s.editSourceRu else s.editSourceZh)
                     },
                     modifier = Modifier.fillMaxWidth(),
                     minLines = 2
@@ -808,11 +818,11 @@ fun DialogueScreen(
                         editingMessage = null
                     }
                 ) {
-                    Text("Перевести заново")
+                    Text(s.retranslate)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { editingMessage = null }) { Text("Отмена") }
+                TextButton(onClick = { editingMessage = null }) { Text(s.cancel) }
             }
         )
     }
@@ -828,6 +838,7 @@ private fun DialogueBubbleCard(
     onEdit: () -> Unit,
     onShowFullscreen: () -> Unit
 ) {
+    val s = LocalAppStrings.current
     val isFromRussian = message.speakerLang == TravelLanguage.RU
     Card(
         onClick = onShowFullscreen,
@@ -869,7 +880,7 @@ private fun DialogueBubbleCard(
             ) {
                 if (message.elapsedMs > 0) {
                     Text(
-                        text = "${String.format("%.1f", message.elapsedMs / 1000.0)} с",
+                        text = "${String.format("%.1f", message.elapsedMs / 1000.0)} ${s.secondsShort}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f)
@@ -877,7 +888,7 @@ private fun DialogueBubbleCard(
                 }
                 if (showEditButton) {
                     IconButton(onClick = onEdit, modifier = Modifier.size(34.dp)) {
-                        Icon(Icons.Rounded.Edit, contentDescription = "Поправить", modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.Edit, contentDescription = s.edit, modifier = Modifier.size(18.dp))
                     }
                 }
                 TextButton(onClick = onSpeakChinese, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
@@ -891,7 +902,7 @@ private fun DialogueBubbleCard(
                     Text("RU", style = MaterialTheme.typography.labelMedium)
                 }
                 IconButton(onClick = onShowFullscreen, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Rounded.Fullscreen, contentDescription = "Крупно", modifier = Modifier.size(20.dp))
+                    Icon(Icons.Rounded.Fullscreen, contentDescription = s.showLarge, modifier = Modifier.size(20.dp))
                 }
             }
         }

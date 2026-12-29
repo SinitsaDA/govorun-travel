@@ -1,5 +1,6 @@
 package ru.sinitsada.govorun.travel.asr
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -37,6 +38,10 @@ data class LidDetectionResult(
  * resident in memory for 0 ms language switching AND hands-free auto RU <-> ZH conversation.
  */
 class DualAsrManager(private val modelManager: OfflineModelManager) {
+    companion object {
+        private const val MAX_LID_SAMPLES = 16_000 * 8 // cap LID analysis to last 8 s
+    }
+
     private val ruEngine = TinyAsrEngine("ru")
     private val zhEngine = TinyAsrEngine("zh")
 
@@ -55,6 +60,7 @@ class DualAsrManager(private val modelManager: OfflineModelManager) {
     private var activeLang: TravelLanguage? = null
 
     private val loadMutex = Mutex()
+    private val sessionMutex = Mutex()
     private val _state = MutableStateFlow(DualAsrState())
     val state: StateFlow<DualAsrState> = _state.asStateFlow()
 
@@ -65,7 +71,7 @@ class DualAsrManager(private val modelManager: OfflineModelManager) {
         _state.value = _state.value.copy(isLoading = true, error = null)
         try {
             val vadFile = modelManager.resolveVadFile()
-                ?: throw IllegalStateException("Не найден файл silero_vad.onnx")
+                ?: throw IllegalStateException("silero_vad.onnx not found")
             val ruFile = modelManager.resolveRuAsrFile()
             val zhFile = modelManager.resolveZhAsrFile()
             val lidFile = modelManager.resolveLidFile()
@@ -104,6 +110,15 @@ class DualAsrManager(private val modelManager: OfflineModelManager) {
                 lidReady = lidHandle != 0L,
                 error = null
             )
+        } catch (ce: CancellationException) {
+            _state.value = _state.value.copy(
+                isLoading = false,
+                ruReady = ruEngine.isReady.value,
+                zhReady = zhEngine.isReady.value,
+                vadReady = vadHandle != 0L,
+                lidReady = lidHandle != 0L
+            )
+            throw ce
         } catch (t: Throwable) {
             _state.value = DualAsrState(
                 isLoading = false,
@@ -111,7 +126,7 @@ class DualAsrManager(private val modelManager: OfflineModelManager) {
                 zhReady = zhEngine.isReady.value,
                 vadReady = vadHandle != 0L,
                 lidReady = lidHandle != 0L,
-                error = t.message ?: "Ошибка загрузки распознавания речи"
+                error = t.message ?: "ASR load failed"
             )
         }
     }
@@ -120,21 +135,34 @@ class DualAsrManager(private val modelManager: OfflineModelManager) {
         ruEngine.validatePair(asrFile, vadFile)
     }
 
-    suspend fun startListening(language: TravelLanguage, contextPhrases: List<String> = emptyList()) {
-        activeLang = language
-        when (language) {
-            TravelLanguage.RU -> ruEngine.startLiveSession(
-                languageCode = "ru",
-                beamWidth = 4,
-                contextPhrases = contextPhrases
-            )
-            TravelLanguage.ZH -> zhEngine.startLiveSession(
-                languageCode = "zh",
-                beamWidth = 4,
-                contextPhrases = contextPhrases
-            )
+    suspend fun startListening(language: TravelLanguage, contextPhrases: List<String> = emptyList()) =
+        sessionMutex.withLock {
+            val prev = activeLang
+            if (prev != null && prev != language) {
+                when (prev) {
+                    TravelLanguage.RU -> ruEngine.cancelLiveSession()
+                    TravelLanguage.ZH -> zhEngine.cancelLiveSession()
+                }
+            }
+            activeLang = language
+            try {
+                when (language) {
+                    TravelLanguage.RU -> ruEngine.startLiveSession(
+                        languageCode = "ru",
+                        beamWidth = 4,
+                        contextPhrases = contextPhrases
+                    )
+                    TravelLanguage.ZH -> zhEngine.startLiveSession(
+                        languageCode = "zh",
+                        beamWidth = 4,
+                        contextPhrases = contextPhrases
+                    )
+                }
+            } catch (t: Throwable) {
+                if (activeLang == language) activeLang = null
+                throw t
+            }
         }
-    }
 
     fun pushChunk(chunk: FloatArray) {
         when (activeLang) {
@@ -144,22 +172,28 @@ class DualAsrManager(private val modelManager: OfflineModelManager) {
         }
     }
 
-    suspend fun finishListening(): TranscriptionResult {
-        val lang = activeLang ?: return TranscriptionResult("", "", 0L)
-        activeLang = null
-        return when (lang) {
-            TravelLanguage.RU -> ruEngine.finishLiveSession()
-            TravelLanguage.ZH -> zhEngine.finishLiveSession()
+    suspend fun finishListening(): TranscriptionResult = sessionMutex.withLock {
+        val lang = activeLang ?: return@withLock TranscriptionResult("", "", 0L)
+        try {
+            when (lang) {
+                TravelLanguage.RU -> ruEngine.finishLiveSession()
+                TravelLanguage.ZH -> zhEngine.finishLiveSession()
+            }
+        } finally {
+            if (activeLang == lang) activeLang = null
         }
     }
 
-    suspend fun cancelListening() {
+    suspend fun cancelListening() = sessionMutex.withLock {
         val lang = activeLang
         activeLang = null
         when (lang) {
             TravelLanguage.RU -> ruEngine.cancelLiveSession()
             TravelLanguage.ZH -> zhEngine.cancelLiveSession()
-            null -> Unit
+            null -> {
+                ruEngine.cancelLiveSession()
+                zhEngine.cancelLiveSession()
+            }
         }
     }
 
@@ -185,7 +219,12 @@ class DualAsrManager(private val modelManager: OfflineModelManager) {
         if (h == 0L || samples.isEmpty()) {
             return@withContext LidDetectionResult(null, 0f, 0f, 1f, 0f)
         }
-        val arr = TinyAsrNative.nativeLidDetectRuZh(h, samples)
+        val slice = if (samples.size > MAX_LID_SAMPLES) {
+            samples.copyOfRange(samples.size - MAX_LID_SAMPLES, samples.size)
+        } else {
+            samples
+        }
+        val arr = TinyAsrNative.nativeLidDetectRuZh(h, slice)
             ?: return@withContext LidDetectionResult(null, 0f, 0f, 1f, 0f)
         val bestStr = arr.getOrNull(0).orEmpty()
         val pRu = arr.getOrNull(1)?.toFloatOrNull() ?: 0f

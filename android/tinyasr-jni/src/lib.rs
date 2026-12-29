@@ -90,7 +90,9 @@ fn pin_to_big_cores() -> u32 {
 
     let mut big: u32 = 0;
     for (idx, &cap) in caps.iter().enumerate() {
-        if cap.saturating_mul(10) >= max_cap.saturating_mul(9) {
+        // Include both Prime and Performance cores (>= 60% of max capacity) so modern 1+3+4 SoCs
+        // do not pile every ASR thread onto a single Prime core.
+        if cap.saturating_mul(10) >= max_cap.saturating_mul(6) {
             unsafe { libc::CPU_SET(idx, &mut set) };
             big += 1;
         }
@@ -169,12 +171,18 @@ fn detect_ru_zh(model: &lid::Model, pcm: &[f32]) -> (String, f32, f32, f32, f32)
     if pcm.is_empty() {
         return (String::new(), 0.0, 0.0, 1.0, 0.0);
     }
-    let speech_owned = model.speech(pcm).unwrap_or_default();
+    const MAX_LID_SAMPLES: usize = 16_000 * 8;
+    let slice: &[f32] = if pcm.len() > MAX_LID_SAMPLES {
+        &pcm[pcm.len() - MAX_LID_SAMPLES..]
+    } else {
+        pcm
+    };
+    let speech_owned = model.speech(slice).unwrap_or_default();
     let speech_sec = speech_owned.len() as f32 / 16_000.0;
     let input: &[f32] = if speech_owned.len() >= 1600 {
         &speech_owned
     } else {
-        pcm
+        slice
     };
 
     let raw_probs = model.predict(input, lid::Mode::Fast);
@@ -681,12 +689,8 @@ pub extern "system" fn Java_ru_sinitsada_govorun_travel_asr_TinyAsrNative_native
             let _ = model.set_vad(&vad_bytes);
         }
     }
-    let big = pin_to_big_cores();
-    let threads = if big > 0 {
-        big as usize
-    } else {
-        2.min(num_cpus_fallback())
-    };
+    // Leave lightweight tinylid unpinned so it never contends with pinned ASR/Hy-MT3 threads.
+    let threads = 2.min(num_cpus_fallback());
     model.set_threads(threads);
 
     Box::into_raw(Box::new(LidHandle { model })) as jlong

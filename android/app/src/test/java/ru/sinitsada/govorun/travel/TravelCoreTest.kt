@@ -12,11 +12,22 @@ import ru.sinitsada.govorun.travel.data.ModelSecurity
 import ru.sinitsada.govorun.travel.data.OfflineModelManager
 import ru.sinitsada.govorun.travel.data.SanyaPhrasebook
 import ru.sinitsada.govorun.travel.data.SemverUtils
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import ru.sinitsada.govorun.travel.model.FoodPreference
+import ru.sinitsada.govorun.travel.model.HandsFreePhase
+import ru.sinitsada.govorun.travel.model.MicInputMode
+import ru.sinitsada.govorun.travel.model.PhraseCategory
+import ru.sinitsada.govorun.travel.model.QuickChineseReplies
+import ru.sinitsada.govorun.travel.model.ThemeMode
 import ru.sinitsada.govorun.travel.model.TranslationStyle
 import ru.sinitsada.govorun.travel.model.TravelLanguage
 import ru.sinitsada.govorun.travel.model.TravelSettings
+import ru.sinitsada.govorun.travel.model.TtsBackendMode
+import ru.sinitsada.govorun.travel.model.UiLanguage
 import ru.sinitsada.govorun.travel.ocr.MenuPriceParser
 import ru.sinitsada.govorun.travel.translate.HyMtPromptBuilder
+import ru.sinitsada.govorun.travel.ui.i18n.AppStrings
 import java.io.File
 
 class TravelCoreTest {
@@ -144,5 +155,75 @@ class TravelCoreTest {
         assertNotNull(ModelSecurity.safeChildFile(base, "voice/model.onnx"))
         assertNull(ModelSecurity.safeChildFile(base, "../escape.onnx"))
         assertNull(ModelSecurity.safeChildFile(base, "/etc/passwd"))
+    }
+
+    @Test
+    fun uiLanguageDefaultsSerializationAndAllStringsComplete() {
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val defaults = TravelSettings()
+        assertEquals(UiLanguage.RU, defaults.uiLanguage)
+        assertFalse(defaults.uiLanguageSelected)
+
+        // Old settings JSON without uiLanguage / uiLanguageSelected must still trigger first-launch picker
+        val upgraded = json.decodeFromString<TravelSettings>("""{"flipTopHalf":true}""")
+        assertEquals(UiLanguage.RU, upgraded.uiLanguage)
+        assertFalse(upgraded.uiLanguageSelected)
+
+        val picked = defaults.copy(uiLanguage = UiLanguage.ZH, uiLanguageSelected = true)
+        val roundTrip = json.decodeFromString<TravelSettings>(json.encodeToString(picked))
+        assertEquals(UiLanguage.ZH, roundTrip.uiLanguage)
+        assertTrue(roundTrip.uiLanguageSelected)
+
+        for (lang in UiLanguage.entries) {
+            val s = AppStrings.forLanguage(lang)
+            assertEquals(lang, s.uiLanguage)
+            assertTrue(s.tabDialogue.isNotBlank())
+            assertTrue(s.tabCards.isNotBlank())
+            assertTrue(s.tabPhoto.isNotBlank())
+            assertTrue(s.tabReady.isNotBlank())
+            assertTrue(s.tabModels.isNotBlank())
+            assertTrue(s.handsFreeIdleReady.isNotBlank())
+            assertTrue(s.handsFreeRetry.isNotBlank())
+            assertTrue(s.languageCardTitle.isNotBlank())
+            for (phase in HandsFreePhase.entries) {
+                assertTrue(s.handsFreePhaseLabel(phase).isNotBlank())
+            }
+            for (mode in MicInputMode.entries) {
+                assertTrue(s.micInputModeChip(mode).isNotBlank())
+                assertTrue(s.micInputModeSubtitle(mode).isNotBlank())
+            }
+            for (tm in ThemeMode.entries) {
+                assertTrue(s.themeModeTitle(tm).isNotBlank())
+            }
+            for (st in TranslationStyle.entries) {
+                assertTrue(s.translationStyleTitle(st).isNotBlank())
+                assertTrue(s.translationStyleShort(st).isNotBlank())
+            }
+            for (tts in TtsBackendMode.entries) {
+                assertTrue(s.ttsModeTitle(tts).isNotBlank())
+            }
+            for (cat in PhraseCategory.entries) {
+                assertTrue(s.phraseCategoryShort(cat).isNotBlank())
+            }
+            for (pref in FoodPreference.entries) {
+                assertTrue(s.foodPrefLabel(pref).isNotBlank())
+            }
+            for (reply in QuickChineseReplies.items) {
+                assertTrue(s.quickReplyLabel(reply).isNotBlank())
+            }
+            for (spec in OfflineModelManager.ALL_DOWNLOADABLE) {
+                assertTrue(s.assetTitle(spec).isNotBlank())
+                assertTrue(s.assetSubtitle(spec).isNotBlank())
+            }
+        }
+    }
+
+    @Test
+    fun handsFreePolicyHandlesSilentAndLowConfidenceFrames() {
+        val silent = LidDetectionResult(null, probRu = 0f, probZh = 0f, probOther = 1f, speechSeconds = 0f)
+        assertNull(HandsFreePolicy.resolveLanguage(silent, TravelLanguage.RU, isFinal = false))
+        assertEquals(TravelLanguage.ZH, HandsFreePolicy.resolveLanguage(silent, TravelLanguage.RU, isFinal = true))
+        assertEquals(TravelLanguage.RU, HandsFreePolicy.resolveLanguage(silent, null, isFinal = true))
+        assertNull(HandsFreePolicy.shouldSwitchTranscriptEngine(TravelLanguage.ZH, silent))
     }
 }
